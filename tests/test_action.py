@@ -27,6 +27,23 @@ def action_script():
     return "\n".join(l[pad:] for l in body) + "\n"
 
 
+def default_base(github):
+    """Evaluate the `base` input's default, `a || b || 'c'`, against a `github` context the way Actions does."""
+    with open(os.path.join(ROOT, "action.yml"), encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    i = next(n for n, l in enumerate(lines) if l.strip() == "base:")
+    expr = next(l for l in lines[i:] if l.strip().startswith("default:")).split("${{", 1)[1].rsplit("}}", 1)[0]
+    for term in (t.strip() for t in expr.split("||")):
+        if term.startswith("'"):
+            return term.strip("'")
+        value = {"github": github}
+        for key in term.split("."):
+            value = value.get(key) if isinstance(value, dict) else None
+        if value:
+            return value
+    return ""
+
+
 class Action(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -88,8 +105,20 @@ class Action(unittest.TestCase):
         self.check(*self.run_step(BASE=before))
 
     def test_default_base_covers_the_whole_push(self):
-        with open(os.path.join(ROOT, "action.yml"), encoding="utf-8") as f:
-            self.assertIn("github.event.pull_request.base.sha || github.event.before || 'HEAD~1'", f.read())
+        # A push of two commits whose first one drops the ensures: the default base must reach back past it.
+        git = ["git", "-C", self.ws, "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        rev = lambda r: subprocess.run(git[:3] + ["rev-parse", r], capture_output=True, text=True).stdout.strip()
+        before = rev("HEAD~1")
+        with open(os.path.join(self.ws, "NOTES.md"), "w") as f:
+            f.write("unrelated\n")
+        subprocess.run(git + ["add", "-A"], check=True)
+        subprocess.run(git + ["commit", "-qm", "docs"], check=True)
+        push = {"before": before}
+        # HEAD~1 alone would see only the docs commit; the default must pick the commit before the push.
+        self.check(*self.run_step(BASE=default_base({"event": push})))
+        # A pull request's base still wins, and a missing before still falls back.
+        self.assertEqual(default_base({"event": {"pull_request": {"base": {"sha": "abc"}}, "before": before}}), "abc")
+        self.assertEqual(default_base({"event": {}}), "HEAD~1")
 
     def test_gate_command_still_runs(self):
         code, out = self.run_step(COMMAND="gate", FAIL_ON="never")

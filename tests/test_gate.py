@@ -780,6 +780,21 @@ class OutsideWorkflows(unittest.TestCase):
         found = self.found(lambda r: r.edit("scripts/test.sh", "-q tests\n", "-q tests || true\n"), **{"scripts/test.sh": script})
         self.assertIn(("red", "ci-softened"), codes(found), found)
 
+    def test_editing_a_message_that_names_a_tool_removes_no_check(self):
+        # Carl's PR #3 review: rewording an echo is not losing the pytest call beside it.
+        script = "#!/bin/sh\nset -e\necho \"Starting pytest\"\npython -m pytest -q tests\n"
+        found = self.found(lambda r: r.edit("scripts/test.sh", "Starting pytest", "Starting unit tests"),
+                           **{"scripts/test.sh": script})
+        self.assertEqual(found, [], found)
+        flow = ("on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo running pytest\n"
+                "      - run: python -m pytest -q\n")
+        found = self.found(lambda r: r.edit(".github/workflows/t.yml", "echo running pytest", "echo running tests"),
+                           **{".github/workflows/t.yml": flow})
+        self.assertNotIn(("red", "ci-check-removed"), codes(found), found)
+        # The real call still counts when it goes.
+        found = self.found(lambda r: r.edit("scripts/test.sh", "python -m pytest -q tests\n", ""), **{"scripts/test.sh": script})
+        self.assertIn(("red", "ci-check-removed"), codes(found), found)
+
     def test_a_composite_action(self):
         action = ("name: check\nruns:\n  using: composite\n  steps:\n    - run: python -m pytest -q\n      shell: bash\n")
         found = self.found(lambda r: r.edit(".github/actions/check/action.yml", "python -m pytest -q", "echo skipped"),

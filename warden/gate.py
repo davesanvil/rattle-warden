@@ -16,6 +16,7 @@ CI in GitHub Actions workflows.
 import collections
 import difflib
 import fnmatch
+import itertools
 import json
 import re
 import subprocess
@@ -429,9 +430,13 @@ def _count(lines, pattern):
     return sum(1 for l in lines if pattern.search(l))
 
 
+# A shell command that only prints (`echo "Starting pytest"`) runs no check, so editing its text removes none.
+SAYS = re.compile(r"^\s*(-\s*)?(run:\s*[|>]?\s*)?(echo|printf|print)\b")
+
+
 def _checks(lines):
     """Check commands, counted per shell command: `pytest && ruff check .` is two, `pip install pytest ruff` one."""
-    return sum(1 for l in lines for part in re.split(r"&&|\|\||;|\|", l) if CHECK_CMD.search(part))
+    return sum(1 for l in lines for part in re.split(r"&&|\|\||;|\|", l) if CHECK_CMD.search(part) and not SAYS.match(part))
 
 
 def _thresholds(lines):
@@ -498,7 +503,8 @@ def gate(diff_text, config=None):
             if exact:
                 exact[3] = True
                 continue
-            near = [i for i in by_run[(f["new"], b)] if not i[3]]
+            # At most one past the cap is collected: enough to know the run is too big to compare.
+            near = list(itertools.islice((i for i in by_run[(f["new"], b)] if not i[3]), FUZZY_POOL + 1))
             # Fuzzy matching is quadratic in a run's size. Past FUZZY_POOL candidates a removed assert counts as gone
             # (READ when the totals balance), so a huge run is slow for nobody and passes nothing unseen.
             best, top = None, 0.8
@@ -655,7 +661,7 @@ def gate(diff_text, config=None):
             if len(was) > len(now) and not any(re.search(re.escape(name), l) for l in plus):
                 out.append(finding(RED, "threshold", path, "%s removed (was %g)" % (name, was[len(now)])))
         # The same number of check commands can still check less (`pytest tests` -> `pytest tests/test_one.py`).
-        changed = [l.strip() for l in runs(minus) if CHECK_CMD.search(l) and l.strip() not in {p.strip() for p in plus}]
+        changed = [l.strip() for l in runs(minus) if _checks([l]) and l.strip() not in {p.strip() for p in plus}]
         if changed and removed_checks <= 0:
             out.append(finding(READ, "check-changed", path, "a check command changed: %s" % "; ".join(changed[:3])))
         if is_cfg:
