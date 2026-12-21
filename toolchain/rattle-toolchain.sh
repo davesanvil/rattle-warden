@@ -87,7 +87,8 @@ head=$(git rev-parse HEAD)
 if [[ $RATTLE_REF =~ ^[0-9a-f]{40}$ && $head != "$RATTLE_REF" ]]; then
   echo "checked out $head, not the requested $RATTLE_REF"; exit 1
 fi
-# Bazel at the version rattle names, checked against the SHA-256 that Bazel publishes beside it.
+# Bazel at the version rattle names, checked against the SHA-256 beside it on the same host (catches a corrupt
+# download, not a compromised host).
 version=$(cat rattle/.bazelversion)
 url=https://github.com/bazelbuild/bazel/releases/download/$version/bazel-$version-linux-x86_64
 mkdir -p /work/bin
