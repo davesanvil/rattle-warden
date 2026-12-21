@@ -1088,6 +1088,25 @@ class SecurityRecheck(unittest.TestCase):
         gate._scan(["x=a/b;" * 20000], "t.test.js")
         self.assertLess(time.monotonic() - start, 5)
 
+    def test_5008205921_wrapping_comment_lines_in_a_string_far_from_tests_is_clean_with_whole_files(self):
+        base = "import pytest\n" + "".join("# note %d\n" % i for i in range(20)) + TEST.split("import pytest\n", 1)[1]
+        new = base.replace("# note 0\n", '"""\n# note 0\n', 1).replace("# note 19\n", '# note 19\n"""\n', 1)
+        r = Repo(lambda r: r._write({"tests/test_calc.py": new}), base=dict(BASE, **{"tests/test_calc.py": base}))
+        try:
+            self.assertFalse(codes(r.findings(whole=True), "red"))
+        finally:
+            r.close()
+
+    def test_5008311905_a_closed_but_misread_file_keeps_the_diff_reading(self):
+        base = JS.replace('it("adds zero"', 'if (ok) /`/.test(s);\nit("adds zero"').replace(
+            "  expect(add(0, 0)).toBe(0);\n});\n", "  expect(add(0, 0)).toBe(0);\n  expect(add(1, 0)).toBe(1);\n});\nif (ok) /`/.test(s);\n")
+        r = Repo(lambda r: r._write({"web/calc.test.js": base.replace("  expect(add(1, 0)).toBe(1);\n", "")}),
+                 base=dict(BASE, **{"web/calc.test.js": base}))
+        try:
+            self.assertIn(("red", "asserts-removed"), codes(r.findings(whole=True)))
+        finally:
+            r.close()
+
     def test_n1_docstrings_and_strings_stay_clean(self):
         for name, change in {
             "docstring added": lambda r: r.edit("tests/test_calc.py", "def test_add():\n", 'def test_add():\n    """Adds."""\n'),

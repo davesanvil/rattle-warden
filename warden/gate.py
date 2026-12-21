@@ -440,17 +440,21 @@ def _read_test(f, path, whole):
     def loss(g):
         return (_asserts(g["minus"]) - _asserts(g["plus"]) + g["hidden"] +
                 _count(g["minus"], TEST_DEF) - _count(g["plus"], TEST_DEF) + g["hidden_tests"])
-    readings = [dict(f)]
+    readings, closed = [dict(f)], False
     if whole:
         o_code, o_states, o_end = _scan(whole[0], path)
-        n_code, n_states, _ = _scan(whole[1], path)
+        n_code, n_states, n_end = _scan(whole[1], path)
         if o_end is None:
             readings.append(dict(f, old_code=o_code, new_code=n_code, old_states=o_states, new_states=n_states))
+            closed = n_end is None
     for g in readings:
         g["minus"], g["plus"] = _side(g, "-", path), _side(g, "+", path)
         g["hidden"], g["hidden_tests"], g["left_open"] = _hidden(g, path)
     best = max(reversed(readings), key=loss)  # on a tie, the whole-file reading
-    best["left_open"] = any(g["left_open"] for g in readings)
+    # "Left open" is the diff reading's guess that a string runs past the change. When both whole files read to a
+    # closed end their counts already cover what it would hide, so the guess alone is no finding; losses still
+    # take the larger reading, since a closed end doesn't prove the lexer read the file right.
+    best["left_open"] = any(g["left_open"] for g in readings) and not (len(readings) > 1 and closed)
     return best
 
 
