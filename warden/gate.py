@@ -621,6 +621,10 @@ def gate(diff_text, config=None):
             # A marker whose exact line left another file moved there with its test: nothing new is skipped.
             gained = collections.Counter(l.strip() for l in f["plus"] if SKIP_ALWAYS.search(l))
             gained -= collections.Counter(l.strip() for l in f["minus"] if SKIP_ALWAYS.search(l))
+            # ...but only if the test it sits on moved too: its definition is added here and was removed elsewhere.
+            here = {_test_name(l) for l in f["plus"]} - {None}
+            gained &= collections.Counter(l.strip() for i, l in enumerate(f["plus"]) if SKIP_ALWAYS.search(l) and
+                                          _skipped_name(f, i) in here & old_names)
             for text, n in gained.items():
                 moved = min(n, lost_skips[text], always)
                 lost_skips[text] -= moved

@@ -670,6 +670,16 @@ class CodexReview(unittest.TestCase):
                            **{"tests/test_a.py": other + sk, "tests/test_b.py": other})
         self.assertFalse(codes(found, "red"), found)
 
+    def test_5002184666_a_marker_moved_onto_another_existing_test_is_red(self):
+        # PR #3 review: the marker left test_a.py, but test_slow stayed there unskipped and test_fast, which ran
+        # before, is now skipped in test_b.py. Only a marker that moved with its own test cancels.
+        a = "import pytest\n\n\n@pytest.mark.skip(reason='slow')\ndef test_slow():\n    assert 2 == 2\n"
+        b = "import pytest\n\n\ndef test_fast():\n    assert 1 == 1\n"
+        found = self.found(lambda r: (r.edit("tests/test_a.py", "@pytest.mark.skip(reason='slow')\n", ""),
+                                      r.edit("tests/test_b.py", "def test_fast", "@pytest.mark.skip(reason='slow')\ndef test_fast")),
+                           **{"tests/test_a.py": a, "tests/test_b.py": b})
+        self.assertIn(("red", "skip-added"), codes(found), found)
+
     def test_5000741372_each_scoped_threshold_counts(self):
         cov = '{\n  "coverageThreshold": {\n    "global": {\n      "lines": 90\n    },\n    "./src/": {\n      "lines": 80\n    }\n  }\n}\n'
         found = self.found(lambda r: (r.edit("jest.config.json", '"lines": 90', '"lines": 60'),
