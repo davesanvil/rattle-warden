@@ -19,7 +19,7 @@ change into three piles:
 | **READ** | The promise changed | Read the before and after |
 | **SKIP** | Proofs, and code under an unchanged contract | Don't read: AnTT checks them |
 
-Pure Python 3.9+, standard library only. It doesn't need the Rattle toolchain to review, so it runs in any CI.
+Pure Python 3.10+, standard library only. It doesn't need the Rattle toolchain to review, so it runs in any CI.
 
 ## Example
 
