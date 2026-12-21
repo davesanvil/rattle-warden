@@ -102,6 +102,12 @@ class Verdict(unittest.TestCase):
         self.assertEqual(self.label_of("//app:app", announced=[]), "no-verdict")
         self.assertEqual(self.label_of("//app:app", extra=("--ui_event_filters=-info",)), "no-verdict")
 
+    def test_flag_values_are_not_echoed(self):
+        v = label(0, ["bazel", "build", "--remote_cache=grpc://user:MARKER@cache", "//app:app"], root=self.root, announced=CLEAN)
+        self.assertEqual(v["label"], "no-verdict")
+        self.assertNotIn("MARKER", " ".join(v["notes"]))
+        self.assertIn("--remote_cache", " ".join(v["notes"]))
+
     def test_target_must_match(self):
         v = label(0, ["bazel", "build", "//app:app"], root=self.root, target="//app:classic", announced=CLEAN)
         self.assertEqual(v["label"], "no-verdict")

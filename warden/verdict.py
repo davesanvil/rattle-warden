@@ -71,7 +71,9 @@ def label(exit_code, command, root=".", bazel_bin=None, target=None, announced=N
     targets = [a for a in args if not a.startswith("-")]
     skipping = [a for a in args if rattle.BAZELRC_RED.search(a) or a in ("--noannounce_rc",) or a.startswith("--ui_event_filters")]
     if skipping:
-        return _no(out, "these flags skip proofs or trust another cache or compiler: " + " ".join(skipping))
+        # Name the flags, not their values: a value may be a credential.
+        return _no(out, "these flags skip proofs, trust another cache or compiler, or hide Bazel's announcements: " +
+                   " ".join(sorted({a.split("=", 1)[0] for a in skipping})))
     if len(targets) != 1 or not targets[0].startswith(("//", ":")) or "..." in targets[0] or "*" in targets[0]:
         return _no(out, "build exactly one target, such as //pkg:name, to get a label")
     if target and target != targets[0]:

@@ -36,7 +36,7 @@ preflight() {
   (( mem_gib >= 30 )) || { echo "FAIL: Docker sees ${mem_gib} GiB; bootstrapping needs a 32 GiB machine"; ok=0; }
   # A memory limit in DOCKER_RUN_ARGS caps the container below what the daemon has. Docker takes
   # --memory=V, --memory V, -m V and -mV, with V a number and an optional b, k, m or g.
-  local i arg value bytes
+  local i arg value bytes number
   for (( i = 0; i < ${#run_args[@]}; i++ )); do
     arg=${run_args[i]} value=
     case $arg in
@@ -48,11 +48,12 @@ preflight() {
     if [[ ! ${value,,} =~ ^([0-9]+)([bkmg]?)$ ]]; then
       echo "FAIL: can't read the memory limit '${value}' in DOCKER_RUN_ARGS"; ok=0; continue
     fi
+    number=$(( 10#${BASH_REMATCH[1]} ))  # base 10, so 032g is 32 GiB, not octal
     case ${BASH_REMATCH[2]} in
-      k) bytes=$(( BASH_REMATCH[1] * 1024 )) ;;
-      m) bytes=$(( BASH_REMATCH[1] * 1048576 )) ;;
-      g) bytes=$(( BASH_REMATCH[1] * 1073741824 )) ;;
-      *) bytes=${BASH_REMATCH[1]} ;;
+      k) bytes=$(( number * 1024 )) ;;
+      m) bytes=$(( number * 1048576 )) ;;
+      g) bytes=$(( number * 1073741824 )) ;;
+      *) bytes=$number ;;
     esac
     (( bytes >= 30 * 1073741824 )) || { echo "FAIL: DOCKER_RUN_ARGS limits the container to ${value}"; ok=0; }
   done
