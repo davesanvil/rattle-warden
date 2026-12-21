@@ -188,6 +188,10 @@ class Mutations(unittest.TestCase):
         self.write("defs.bzl", "def crate(name):\n    rattle_library(name = name, proved = False)\n")
         self.assertFinding("red", "build-config")
 
+    def test_macro_setting_proof_switch_by_key_is_red(self):
+        self.write("tools/fork.bzl", 'def rattle_library(**kw):\n    kw["proved"] = 0\n    native.filegroup(**kw)\n')
+        self.assertFinding("red", "build-config")
+
     def test_deps_change_is_read(self):
         self.edit("BUILD.bazel", '"@rattle//library/std"', '"//my/fork/std"')
         self.assertFinding("read", "deps")
