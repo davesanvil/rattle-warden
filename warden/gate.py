@@ -446,6 +446,11 @@ def _commands(line):
     parts, cur, quote, i = [], "", None, 0
     while i < len(line):
         c = line[i]
+        if c == "\\" and quote != "'":
+            # A backslash escapes the next character, inside double quotes or bare (`\"` doesn't close a string).
+            cur += line[i:i + 2]
+            i += 2
+            continue
         if quote:
             quote = None if c == quote else quote
         elif c in "'\"":

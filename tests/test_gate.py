@@ -795,6 +795,11 @@ class OutsideWorkflows(unittest.TestCase):
         quoted = "#!/bin/sh\necho \"Setup complete; running pytest\"\npython -m pytest -q\n"
         found = self.found(lambda r: r.edit("scripts/t.sh", "running pytest", "running unit tests"), **{"scripts/t.sh": quoted})
         self.assertEqual(found, [], found)
+        # Nor does one behind an escaped quote inside the string.
+        escaped = '#!/bin/sh\necho "Run \\"pytest && ruff check .\\" next"\npython -m pytest -q\n'
+        found = self.found(lambda r: r.edit("scripts/t.sh", 'pytest && ruff check .\\"', 'tests && lint\\"'),
+                           **{"scripts/t.sh": escaped})
+        self.assertEqual(found, [], found)
         # The real call still counts when it goes.
         found = self.found(lambda r: r.edit("scripts/test.sh", "python -m pytest -q tests\n", ""), **{"scripts/test.sh": script})
         self.assertIn(("red", "ci-check-removed"), codes(found), found)
