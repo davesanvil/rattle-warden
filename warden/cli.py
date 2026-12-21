@@ -4,6 +4,7 @@
 
 import argparse
 import json
+import subprocess
 import sys
 
 from . import __version__, gate, review, source, verdict
@@ -26,7 +27,8 @@ def _markdown(result, limit_skip=8, titles=TITLES):
         lines += ["", "## " + titles[lvl], ""]
         shown = items if lvl != "skip" else items[:limit_skip]
         for f in shown:
-            at = "%s:%s" % (f["path"], f["line"]) if f.get("line") else f["path"]
+            # Paths come from the change itself; no backtick may close the code span early.
+            at = ("%s:%s" % (f["path"], f["line"]) if f.get("line") else f["path"]).replace("`", "'")
             lines.append("- `%s` %s" % (at, f["message"]))
             for tag in ("before", "after"):
                 if f.get(tag):
@@ -101,7 +103,12 @@ def main(argv=None):
             p.error("gate needs exactly one of --diff FILE or --git REPO BASE HEAD")
         if a.git:
             repo, base, head = a.git
-            text = gate.git_diff(repo, base, head)
+            try:
+                text = gate.git_diff(repo, base, head)
+            except (OSError, subprocess.CalledProcessError) as e:
+                # Say so plainly; a gate that can't read the change has not passed it.
+                sys.stderr.write("warden gate could not read %s...%s in %s: %s\n" % (base, head, repo, e))
+                return 3
         else:
             base, head = "diff", a.diff
             text = sys.stdin.read() if a.diff == "-" else open(a.diff, encoding="utf-8", errors="replace").read()

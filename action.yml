@@ -22,13 +22,14 @@ runs:
         HEAD_REF: ${{ inputs.head }}
         FAIL_ON: ${{ inputs.fail-on }}
         COMMAND: ${{ inputs.command }}
-        PYTHONPATH: ${{ github.action_path }}
       run: |
         set -o pipefail
         case "$COMMAND" in
-          diff) set -- diff --git . "$BASE" "$HEAD_REF" ;;
+          diff) set -- diff --git "$GITHUB_WORKSPACE" "$BASE" "$HEAD_REF" ;;
           # gate compares HEAD with where it left BASE, so the checkout needs history (fetch-depth: 0).
-          gate) set -- gate --git . "$BASE" "$HEAD_REF" ;;
+          gate) set -- gate --git "$GITHUB_WORKSPACE" "$BASE" "$HEAD_REF" ;;
           *) echo "command must be diff or gate, not: $COMMAND" >&2; exit 2 ;;
         esac
+        # Run from the action's own folder, so a `warden/` package in the change can't stand in for this one.
+        cd "$GITHUB_ACTION_PATH"
         python3 -m warden "$@" --fail-on "$FAIL_ON" | tee -a "$GITHUB_STEP_SUMMARY"

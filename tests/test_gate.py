@@ -9,7 +9,7 @@ import os
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 from warden import cli, gate
 
@@ -198,6 +198,37 @@ class LookAlikes(unittest.TestCase):
         self.assertTrue(any("non-test file deleted" in f["message"] for f in found if f["code"] == "tests-removed"), found)
 
 
+class Hidden(unittest.TestCase):
+    """Weakenings the net totals hide: they must still show, at READ."""
+
+    def findings(self, change):
+        r = Repo(change)
+        try:
+            return r.findings()
+        finally:
+            r.close()
+
+    def test_a_removed_assert_behind_new_ones_elsewhere(self):
+        def balance(r):
+            r.edit("tests/test_calc.py", "    assert add(-1, 1) == 0\n", "")
+            r.put("tests/test_more.py", "from calc import add\n\n\ndef test_big():\n    assert add(10, 10) == 20\n")
+        found = self.findings(balance)
+        self.assertIn(("read", "asserts-moved"), codes(found), found)
+
+    def test_a_replaced_test(self):
+        def swap(r):
+            r.edit("tests/test_calc.py", "def test_add_floats():\n    assert add(0.5, 0.5) == 1.0\n",
+                   "def test_trivial():\n    assert True\n")
+        found = self.findings(swap)
+        self.assertIn(("read", "tests-replaced"), codes(found), found)
+        self.assertTrue(any("test_add_floats" in f["message"] for f in found), found)
+
+    def test_a_narrowed_check_command(self):
+        found = self.findings(lambda r: r.edit(".github/workflows/ci.yml", "python -m pytest -q tests",
+                                               "python -m pytest -q tests/test_calc.py::test_add"))
+        self.assertIn(("read", "check-changed"), codes(found), found)
+
+
 class Config(unittest.TestCase):
     def test_a_change_cannot_loosen_its_own_gate(self):
         def loosen(r):
@@ -235,6 +266,18 @@ class Cli(unittest.TestCase):
             code, text = self.run_cli("gate", "--git", r.root, "main", "change", "--fail-on", "red", "--json")
             self.assertEqual(code, 2)
             self.assertEqual(json.loads(text)["findings"][0]["code"], "skip-added")
+        finally:
+            r.close()
+
+    def test_an_unreadable_change_is_an_error_not_a_pass(self):
+        r = Repo(lambda r: None)
+        try:
+            err = io.StringIO()
+            with redirect_stderr(err):
+                code, text = self.run_cli("gate", "--git", r.root, "main", "no-such-branch")
+            self.assertEqual(code, 3)
+            self.assertIn("could not read", err.getvalue())
+            self.assertEqual(text, "")
         finally:
             r.close()
 

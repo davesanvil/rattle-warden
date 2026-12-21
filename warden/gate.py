@@ -13,6 +13,7 @@ not a loss. It is lexical: it sees test and assert shapes in Python and JavaScri
 CI in GitHub Actions workflows.
 """
 
+import collections
 import fnmatch
 import json
 import re
@@ -22,6 +23,7 @@ from .review import READ, RED, SKIP, finding
 
 # What counts as a test file: tests/ folders, test_*.py, *_test.py, *.test.ts, *.spec.js, conftest.py ...
 TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*\.py$|_test\.py$|\.(test|spec)\.[cm]?[jt]sx?$|(^|/)conftest\.py$")
+TEST_NAME = re.compile(r"^\s*(?:async\s+)?def\s+(test\w*)\s*\(|^\s*(?:it|test)\s*\(\s*['\"`]([^'\"`]+)")
 TEST_DEF = re.compile(r"^\s*(async\s+)?def\s+test\w*\s*\(|^\s*(it|test)(\.each\([^)]*\))?\s*\(\s*['\"`]|^\s*class\s+Test\w*")
 ASSERTION = re.compile(r"\bassert\b|\bself\.assert\w*\(|\bpytest\.raises\(|\bexpect\(|\bassert\.\w+\(|\bt\.(is|not|true|false|deepEqual|throws)\(")
 # A skip with no condition turns a test off everywhere; a conditional one turns it off only where the
@@ -135,6 +137,23 @@ def gate(diff_text, config=None):
     where = ", ".join(sorted({f["new"] for f in tests
                               if _count(f["minus"], TEST_DEF) + _count(f["minus"], ASSERTION) >
                               _count(f["plus"], TEST_DEF) + _count(f["plus"], ASSERTION)})[:5])
+    # Net counting lets an added test hide a removed one, so also look by name and per file. A loss the
+    # totals hide is READ: it is often a rename or a split, but a reviewer should see which one it is.
+    names = lambda side: collections.Counter((m.group(1) or m.group(2)) for f in tests for l in f[side] for m in [TEST_NAME.search(l)] if m)
+    gone = sorted((names("minus") - names("plus")).elements())
+    if gone and lost_tests <= 0:
+        out.append(finding(READ, "tests-replaced", where or "(tests)", "%d test%s no longer present by name: %s" %
+                           (len(gone), "" if len(gone) == 1 else "s", ", ".join(gone[:5]))))
+    # An assert whose exact line turns up added elsewhere moved; one that turns up nowhere is gone.
+    added = {l.strip() for f in tests for l in f["plus"]}
+    # Only a file that ends with fewer asserts counts; an assert edited in place is a change, not a loss.
+    shrunk = sorted({f["new"] for f in tests if f["status"] != "deleted" and
+                     _count(f["minus"], ASSERTION) > _count(f["plus"], ASSERTION)
+                     for l in f["minus"] if ASSERTION.search(l) and l.strip() not in added})
+    if shrunk and lost_asserts <= 0:
+        out.append(finding(READ, "asserts-moved", ", ".join(shrunk[:5]),
+                           "assertions removed here while others were added elsewhere; check the removed ones still hold"))
+
     # Tests removed with the code they cover are still removed; say so, so the reviewer can confirm it.
     src_gone = sum(1 for f in files if f["status"] == "deleted" and f not in tests)
     with_src = "; %d non-test file%s deleted in the same change" % (src_gone, "" if src_gone == 1 else "s") if src_gone else ""
@@ -199,7 +218,13 @@ def gate(diff_text, config=None):
                 out.append(finding(level, "threshold", path, "%s %s: %g -> %g" % (name, how, before[key], after[key])))
             elif key in before and key not in after and not any(re.search(re.escape(name), l) for l in f["plus"]):
                 out.append(finding(RED, "threshold", path, "%s removed (was %g)" % (name, before[key])))
-        if is_ci and not soft and removed_checks <= 0 and (f["minus"] or f["status"] == "added"):
+        # The same number of check commands can still check less (`pytest tests` -> `pytest tests/test_one.py`).
+        # A step's name or description mentioning a tool runs nothing.
+        cmd = lambda l: CHECK_CMD.search(l) and not re.match(r"\s*-?\s*(name|description):", l)
+        changed = [l.strip() for l in runs(f["minus"]) if cmd(l) and l.strip() not in {p.strip() for p in f["plus"]}]
+        if changed and removed_checks <= 0:
+            out.append(finding(READ, "check-changed", path, "a check command changed: %s" % "; ".join(changed[:3])))
+        if is_ci and not soft and removed_checks <= 0 and not changed and (f["minus"] or f["status"] == "added"):
             out.append(finding(READ, "ci-changed", path, "workflow changed; check what runs and when"))
 
     # Suppressions: each one turns a check off for a line.
