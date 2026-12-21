@@ -77,6 +77,20 @@ class Action(unittest.TestCase):
         self.check(*self.run_step(PYTHONPATH=self.ws))
         self.check(*self.run_step(PYTHONPATH="."))
 
+    def test_first_push_falls_back_to_the_last_commit(self):
+        # On a new branch GitHub sends github.event.before as forty zeros; that must not be an error or a pass.
+        code, out = self.run_step(BASE="0" * 40)
+        self.check(code, out)
+        self.assertIn("::warning::", out)
+
+    def test_push_base_is_the_commit_before_the_push(self):
+        before = subprocess.run(["git", "-C", self.ws, "rev-parse", "HEAD~1"], capture_output=True, text=True).stdout.strip()
+        self.check(*self.run_step(BASE=before))
+
+    def test_default_base_covers_the_whole_push(self):
+        with open(os.path.join(ROOT, "action.yml"), encoding="utf-8") as f:
+            self.assertIn("github.event.pull_request.base.sha || github.event.before || 'HEAD~1'", f.read())
+
     def test_gate_command_still_runs(self):
         code, out = self.run_step(COMMAND="gate", FAIL_ON="never")
         self.assertFalse(os.path.exists(self.marker), out)

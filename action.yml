@@ -5,8 +5,8 @@ inputs:
     description: diff (a Rattle change's contracts and proofs) or gate (tests, skips, CI and rule files in any repository)
     default: diff
   base:
-    description: Git ref to compare against
-    default: ${{ github.event.pull_request.base.sha || 'HEAD~1' }}
+    description: Git ref to compare against (default the pull request's base, else the commit before the push)
+    default: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD~1' }}
   head:
     description: Git ref to review
     default: HEAD
@@ -24,6 +24,12 @@ runs:
         COMMAND: ${{ inputs.command }}
       run: |
         set -o pipefail
+        # A push that creates a branch has no commit before it (GitHub sends forty zeros): review its last commit.
+        case "$BASE" in
+          *[!0]*) ;;
+          *) echo "::warning::no commit before this push (a new branch); reviewing HEAD~1 only, set base to cover more"
+             BASE=HEAD~1 ;;
+        esac
         case "$COMMAND" in
           diff) set -- diff --git "$GITHUB_WORKSPACE" "$BASE" "$HEAD_REF" ;;
           # gate compares HEAD with where it left BASE, so the checkout needs history (fetch-depth: 0).

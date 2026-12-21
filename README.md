@@ -75,20 +75,68 @@ Label a build with what it actually proves. The warden runs the build itself and
 with literal proof settings, and with no option that skips validation actions (where proofs run) or
 trusts another cache or compiler. It adds `--announce_rc` and checks the rc options Bazel itself says it
 applied, `--config` expansions included; those lines are not echoed, since rc values can hold credentials.
-It reads `proved`, `unproved`, `axioms`, and `NAME.verdict.axioms` only where this build declares it. A library gets `library-checked`, since upstream says some checks run only on a whole program:
+The rule must be loaded from `@rattle//bazel:rules.bzl` (and nothing in `MODULE.bazel` may override or remap
+`@rattle`), and nothing may follow `--` in the build arguments. It won't run the build at all when `tools/bazel`,
+`.bazeliskrc` or a forked `.bazelversion` could put another program in Bazel's place, and it runs bazelisk with
+`BAZELISK_SKIP_WRAPPER=1`. It reads `proved`, `unproved`, `axioms`, and `NAME.verdict.axioms` only where this
+build declares it and `bazel-bin` is Bazel's own link out of the module; a binary with `cc_deps` or `rust_deps`
+is at best `proved-with-axioms`. A library gets `library-checked`, since upstream says some checks run only on a whole program:
 
 ```sh
 warden verdict --root path/to/module -- bazel build //pkg:name
 # verdict: proved | proved-with-axioms | library-checked | partially-proved | unproved | no-verdict | failed
 ```
 
-In GitHub Actions, on pull requests:
+**`verdict` builds the change, and a build runs the change's own code** (its `.bazelrc`, repository rules,
+genrules). On someone else's change, run it only inside the toolchain container (below) or another sandbox,
+never with credentials mounted. `diff` and `surface` only read files and git objects, so they are safe anywhere.
+
+In GitHub Actions:
 
 ```yaml
-- uses: actions/checkout@v4
-  with: { fetch-depth: 0 }
-- uses: davesanvil/rattle-warden@main   # or a commit SHA
-  with: { fail-on: red }
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  warden:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@<commit-sha>   # the release you trust, by commit
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: davesanvil/rattle-warden@<commit-sha>   # pin a commit first; @main follows every change
+        with: { fail-on: red }
+```
+
+The base is the pull request's base or, on a push, `github.event.before`, so every commit of the push is
+reviewed (a push that creates a branch has no earlier commit; then only `HEAD~1` is, with a warning).
+`fetch-depth: 0` makes both ends available.
+
+On `pull_request`, GitHub runs the pull request's own copy of the workflow, so the change can delete the step
+or set `fail-on: never` (the warden would flag the edit, but the edited workflow is the one that runs). To
+enforce the check, make it a **required workflow in a repository ruleset**, which a pull request can't edit,
+or run it from a separate `pull_request_target` workflow that checks out only the base branch, fetches the
+pull request as git objects and never checks its code out. The warden reads those objects and runs nothing
+from them:
+
+```yaml
+on: pull_request_target
+permissions:
+  contents: read
+jobs:
+  warden:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@<commit-sha>   # the base branch: trusted code only
+        with: { fetch-depth: 0, persist-credentials: false }
+      - env: { PR: "${{ github.event.pull_request.number }}" }   # a private repository needs a token for this fetch
+        run: git fetch --no-tags origin "+refs/pull/$PR/head:refs/warden/head"
+      - uses: davesanvil/rattle-warden@<commit-sha>
+        with: { base: "${{ github.event.pull_request.base.sha }}", head: refs/warden/head, fail-on: red }
 ```
 
 For coding agents, [`skills/rattle-warden/SKILL.md`](skills/rattle-warden/SKILL.md) is an
@@ -168,15 +216,19 @@ Every rule comes from Rattle's own documents; the source cites them.
 | `proved = False`, `proves_on_build = False`, new `unproved`, `unproved_tests`, `axioms`, `cc_deps`, `rust_deps` | RED | Proofs skipped or assumptions added (rules.bzl) |
 | `axiom` declared in any `.antt` | RED | A proof may assume it |
 | `.bazelrc` gains a disk or remote cache, swaps the compiler, or skips validations (`--norun_validations`, `--output_groups`); a `.bzl` macro gains `proved = False`, `axioms`... | RED | "Do not share AnTT's or Bazel's cache"; proofs are validation actions; a macro sets every rule that uses it |
-| A BUILD file it can't read | RED | Fails closed: it may turn proofs off |
+| A BUILD or `.rt` file it can't read, or nested too deep to read | RED | Fails closed: it may turn proofs off |
+| A rule (`rattle_*` or any rule a BUILD file calls) loaded from somewhere else, or rebound | RED | That code decides what the rule proves |
+| `tools/bazel`, `.bazeliskrc`, or a `.bazelversion` naming a fork | RED | Another program runs in Bazel's place |
+| `proved` or `proves_on_build` set to anything but `True` (`0`, `None` count as off) | RED | Proofs skipped |
 | Code changed in an unproved crate or module | RED | No proof covers it |
 | A trait impl's method gains `#[unconfined]` or `#[partial]` | RED | "An impl adds only when it ends and what it does"; whoever names it inherits that |
 | Public clause changed, signature changed, new public promise, public types and constants, `specs/`, `lemmas/`, AnTT libraries, ghost blocks, `deps`, `logic`, `processor`, settings computed by `select()` or variables | READ | This is the promise; a person judges it |
+| `use`, `mod` declarations, `macro_rules!`, macro calls, attributes on `mod`/`impl`/`trait`, any other edit to an `.rt` file outside what the reader models; other `load()` changes; `.bazelversion`, `MODULE.bazel.lock`, `WORKSPACE`, `.bazelignore`, `REPO.bazel`, `*.patch`, native sources (`.c`, `.h`, `.cc`...) | READ | They change what a contract names or which code and tools a build uses |
 | A private function's termination or effects (`#[total]`, `#[partial]`, `#[unconfined]`, `total_if`, `spec`...); code where no rule is known to prove it | READ | These marks can travel to callers; coverage must be established, not assumed |
 | `proofs/`, a private function's `requires`/`ensures`, code under an unchanged contract, a public function moved to another file with the same contract | SKIP | Callers' and its own proofs check them when the build passes |
 
 Rule settings are read through module-level constants and `**OPTIONS` dicts, so `NO = False` then
-`proved = NO` is still RED.
+`proved = NO` is still RED. In folder mode a symlink that leaves the tree is reported and never read.
 
 It reads Rattle lexically (comments, strings, raw strings, nested generics, `impl`/`trait`/`mod`/`extern`
 blocks). On the upstream tree it reads 8,002 `.rt` files and 82,595 functions in 11 to 14 seconds on 4 cores.
