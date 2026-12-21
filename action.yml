@@ -31,5 +31,7 @@ runs:
           *) echo "command must be diff or gate, not: $COMMAND" >&2; exit 2 ;;
         esac
         # Run from the action's own folder, so a `warden/` package in the change can't stand in for this one.
+        # PYTHONSAFEPATH (3.11+) keeps the working folder off sys.path, and PYTHONPATH replaces any job-level
+        # value that could point at the change, so no module in it (difflib.py, warden/) is ever imported.
         cd "$GITHUB_ACTION_PATH"
-        python3 -m warden "$@" --fail-on "$FAIL_ON" | tee -a "$GITHUB_STEP_SUMMARY"
+        PYTHONSAFEPATH=1 PYTHONPATH="$GITHUB_ACTION_PATH" python3 -m warden "$@" --fail-on "$FAIL_ON" | tee -a "$GITHUB_STEP_SUMMARY"
