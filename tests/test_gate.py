@@ -1062,6 +1062,32 @@ class SecurityRecheck(unittest.TestCase):
                                                             '    _ = "\\\n    assert add(0.5, 0.5) == 1.0\\\n    "\n')).items():
             self.assertIn(("red", "asserts-removed"), codes(found), mode)
 
+    def test_pr4c_p1_a_division_is_not_a_regex(self):
+        # `i++ /`/ 1` divides, so the backtick opens a real template that hides what follows.
+        for opener in ("let i = 1; const t = i++ /`/ 1;", "const t = o.in /`/ 1;", "const t = {} /`/ 1;",
+                       "const t = x! /`/ 1;", "const t = a\n  /`/ 1;"):
+            with self.subTest(opener):
+                for mode, found in self.found_both(lambda r: r.edit(
+                        "web/calc.test.js", 'it("adds zero", () => {\n  expect(add(0, 0)).toBe(0);\n});\n',
+                        opener + '\nit("adds zero", () => {\n  expect(add(0, 0)).toBe(0);\n});\n/`/ 1;\n')).items():
+                    self.assertTrue(codes(found, "red") & {("red", "asserts-removed"), ("red", "tests-removed"),
+                                                           ("red", "text-left-open")}, (mode, found))
+
+    def test_pr4c_p2_the_languages_own_line_ends_split_lines(self):
+        py = lambda r: r.edit("tests/test_calc.py", "    assert add(0.5, 0.5) == 1.0\n",
+                              '    pass  # \r    """\n    assert add(0.5, 0.5) == 1.0\n    # \r    """\n')
+        js = lambda r: r.edit("web/calc.test.js", "  expect(add(0, 0)).toBe(0);\n",
+                              "  // \u2028/*\n  expect(add(0, 0)).toBe(0);\n  // \u2028*/\n")
+        for name, change in {"python CR": py, "js U+2028": js}.items():
+            with self.subTest(name):
+                for mode, found in self.found_both(change).items():
+                    self.assertIn(("red", "asserts-removed"), codes(found), mode)
+
+    def test_pr4c_p4_many_divisions_stay_fast(self):
+        start = time.monotonic()
+        gate._scan(["x=a/b;" * 20000], "t.test.js")
+        self.assertLess(time.monotonic() - start, 5)
+
     def test_n1_docstrings_and_strings_stay_clean(self):
         for name, change in {
             "docstring added": lambda r: r.edit("tests/test_calc.py", "def test_add():\n", 'def test_add():\n    """Adds."""\n'),

@@ -257,6 +257,9 @@ trust surface is the contracts, specs and build rules. We found no equivalent fo
 
 ## Limits
 
+- `gate` and `diff` are review aids against accidental or casual weakening, not a security boundary against an
+  author who studies their lexer and rules. Keep a human review on what they pass.
+
 - Whether a *changed* clause is weaker is a semantic question; it's READ unless it becomes `⊤`/`⊥`.
 - A clause keyword it doesn't know is kept as text, so changes still show; an unreadable function is reported.
 - `verdict` reads rule settings statically; a setting computed at load time (a variable it can't resolve, `select()`) gives `no-verdict`,

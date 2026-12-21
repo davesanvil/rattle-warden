@@ -268,77 +268,95 @@ def _scan(lines, path, start=None):
     are not asserts, plus the state before each line and at the end. One quote-aware pass per line, with a
     JavaScript /* block comment */, a Python triple-quoted string and a JavaScript `template` carried from one
     line to the next; code after a closed one stays. A state is None, "*/" (in a block comment) or the closing
-    quote of a string still open."""
+    quote of a string still open. A line holding the language's other line ends (a lone CR; in JavaScript also
+    U+2028 and U+2029) is read as the several lines the language sees."""
     py = path.endswith(".py")
+    ends = re.compile("\r" if py else "[\r\u2028\u2029]")
     in_block, carry = start == "*/", start if start not in (None, "*/") else None
-    out, before = [], []
-    for line in lines:
+    out, before, tail = [], [], ""  # tail: the last code read, to tell a /regex/ from a division
+    for whole in lines:
         before.append("*/" if in_block else carry)
-        if not py and not in_block and carry is None and line.strip().startswith("*") and not line.strip().startswith("**"):
+        if not py and not in_block and carry is None and whole.strip().startswith("*") and not whole.strip().startswith("**"):
             out.append("")  # the middle of a block comment whose opening line sits in context, outside the diff
             continue
-        kept, quote, i = [], None, 0
-        while i < len(line):
-            ch = line[i]
-            if in_block:
-                if line.startswith("*/", i):
-                    in_block, i = False, i + 2
-                else:
+        parts = []
+        for line in ends.split(whole):
+            kept, quote, i = [], None, 0
+            while i < len(line):
+                ch = line[i]
+                if in_block:
+                    if line.startswith("*/", i):
+                        in_block, i = False, i + 2
+                    else:
+                        i += 1
+                    continue
+                if carry:  # inside a string that may span lines: its text is not code, so drop it
+                    if ch == "\\":
+                        i += 2
+                    elif line.startswith(carry, i):
+                        i += len(carry)
+                        kept.append('""')
+                        carry = None
+                    else:
+                        i += 1
+                    continue
+                if quote:
+                    kept.append(ch)
+                    if ch == "\\" and i + 1 < len(line):
+                        kept.append(line[i + 1])
+                        i += 2
+                        continue
+                    if ch == quote:
+                        quote = None
                     i += 1
-                continue
-            if carry:  # inside a string that may span lines: its text is not code, so drop it
-                if ch == "\\":
-                    i += 2
-                elif line.startswith(carry, i):
-                    i += len(carry)
-                    kept.append('""')
-                    carry = None
-                else:
-                    i += 1
-                continue
-            if quote:
+                    continue
+                if py and ch == "#" or not py and line.startswith("//", i):
+                    break
+                if not py and line.startswith("/*", i):
+                    in_block, i = True, i + 2
+                    continue
+                if not py and ch == "/":
+                    end = _regex_end(line, i, (tail + "".join(kept[-24:]))[-24:])
+                    if end:  # a /regex/ literal: its quotes and backticks open no string
+                        kept.append("/re/")
+                        i = end
+                        continue
+                if py and line.startswith(('"""', "\'\'\'"), i):
+                    carry, i = line[i:i + 3], i + 3
+                    continue
+                if ch in "'\"`":
+                    quote = ch
                 kept.append(ch)
-                if ch == "\\" and i + 1 < len(line):
-                    kept.append(line[i + 1])
-                    i += 2
-                    continue
-                if ch == quote:
-                    quote = None
                 i += 1
-                continue
-            if py and ch == "#" or not py and line.startswith("//", i):
-                break
-            if not py and line.startswith("/*", i):
-                in_block, i = True, i + 2
-                continue
-            if not py and ch == "/":
-                end = _regex_end(line, i, "".join(kept))
-                if end:  # a /regex/ literal: its quotes and backticks open no string
-                    kept.append("/re/")
-                    i = end
-                    continue
-            if py and line.startswith(('"""', "\'\'\'"), i):
-                carry, i = line[i:i + 3], i + 3
-                continue
-            if ch in "'\"`":
-                quote = ch
-            kept.append(ch)
-            i += 1
-        if quote == "`" or quote and line.endswith("\\"):
-            carry = quote  # a template, or a quoted string ended with a backslash, runs on to the next line
-        out.append("".join(kept))
+            if quote == "`" or quote and line.endswith("\\"):
+                carry = quote  # a template, or a quoted string ended with a backslash, runs on to the next line
+            code = "".join(kept)
+            tail = (tail + " " + code)[-24:] if code.strip() else tail
+            parts.append(code)
+        out.append(" ".join(parts))
     return out, before, "*/" if in_block else carry
 
 
-# Where a "/" starts a regex literal rather than a division: after an operator, an opening bracket, a comma,
-# the start of the line, or a keyword that takes an expression.
-REGEX_BEFORE = re.compile(r"(^|[=(,:\[!&|?{};+\-*%<>~^]|\b(return|typeof|case|do|else|in|of|void|yield|await))\s*$")
+def _regex_ok(before):
+    """Whether a "/" after this code starts a regex literal. Only where a division can't stand: after an operator
+    other than ++ or --, an opening bracket, a comma, a semicolon, an expression keyword, or at the very start."""
+    t = before.rstrip()
+    if not t:
+        return True
+    if t.endswith(("++", "--")):
+        return False  # `i++ / 2` divides
+    c = t[-1]
+    if c == "!":
+        return len(t) < 2 or not (t[-2].isalnum() or t[-2] in "_$)]")  # `x! / 2` is TypeScript's non-null, then divides
+    if c in "=(,:[&|?{;~^<>*%+-":
+        return True
+    return bool(re.search(r"(?<![.$#\w])(return|typeof|case|do|else|in|void|delete|instanceof|new|throw)$", t))
 
 
 def _regex_end(line, i, before):
     """The index just past a JavaScript /regex/ starting at line[i], or None when this "/" is a division or the
     literal doesn't close on this line. Character classes may hold an unescaped "/"."""
-    if not REGEX_BEFORE.search(before):
+    if not _regex_ok(before):
         return None
     j, in_class = i + 1, False
     while j < len(line):
@@ -431,7 +449,9 @@ def _read_test(f, path, whole):
     for g in readings:
         g["minus"], g["plus"] = _side(g, "-", path), _side(g, "+", path)
         g["hidden"], g["hidden_tests"], g["left_open"] = _hidden(g, path)
-    return max(reversed(readings), key=loss)  # on a tie, the whole-file reading
+    best = max(reversed(readings), key=loss)  # on a tie, the whole-file reading
+    best["left_open"] = any(g["left_open"] for g in readings)
+    return best
 
 
 def _hidden(f, path):
