@@ -19,7 +19,7 @@ import argparse, datetime, fcntl, hashlib, json, os, re, subprocess, sys, tempfi
 
 TZ = zoneinfo.ZoneInfo("America/New_York")
 MAX_TRIES = 3             # failures before a pull request is reported as unresolved; it is still retried
-OVERLAP = datetime.timedelta(minutes=10)  # windows overlap by this much; `processed` drops the repeats
+OVERLAP = datetime.timedelta(minutes=10)  # each run looks back this far for late-indexed updates
 LAG = datetime.timedelta(minutes=5)       # search indexes trail updates, so a window ends this far in the past
 DIGEST_LINES, DIGEST_CHARS = 40, 3500     # the whole post, header included
 PER_PAGE, MAX_PAGE = 100, 10              # GitHub search: 100 a page, 1,000 results at most
@@ -255,59 +255,99 @@ def parse(t):
     return datetime.datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
 
 
-def scan(a, st, repo, mirror, pol, clock, done):
-    """Judge one window of updates after the watermark. True: the window is done and the watermark moved, so
-    look again. False: nothing left to look at, or search failed. None: stop the run (time or quiet hours).
+def listing(a, repo, lo, hi, clock, first=None):
+    """Every pull request updated in [lo, hi] as {number: updated_at}, and whether that list is whole: GitHub
+    called every page complete, every page reported the same total, and the distinct pull requests number
+    exactly that total. Rows are counted by pull request, not by row, because two ties that swap places
+    between pages show one twice and the other never."""
+    items, totals, incomplete, page = {}, set(), False, 0
+    while page < MAX_PAGE:
+        page += 1
+        rows, total, inc = first if page == 1 and first else search_page(a, repo, lo, hi, page, clock)
+        totals.add(total)
+        incomplete = incomplete or inc
+        for n, updated in rows:
+            items[n] = max(updated, items.get(n, updated))
+        if not rows or page * PER_PAGE >= total:
+            break
+    whole = not incomplete and len(totals) == 1 and len(items) == totals.pop()
+    return items, whole
 
-    The window shrinks until one search page holds it, so the list is one consistent response: a pull request
-    updated while we work moves out of the window, never shifts another one past us. The watermark moves to
-    the window's end only once every pull request in it is done and GitHub called the list complete."""
-    # Whole seconds throughout: search and the watermark both work to the second.
-    wm = parse(st.data["watermark"][repo])
-    hi = (now() - LAG).replace(microsecond=0)
-    if hi <= wm:
-        return False
+
+def judge_all(a, st, repo, mirror, pol, clock, done, items):
+    """Judge each listed pull request not yet judged at that update. False: stop the run."""
     processed = st.data["processed"].setdefault(repo, {})
-    flag = repo + ":incomplete"
+    for n, updated in sorted(items.items(), key=lambda i: (i[1], i[0])):
+        if processed.get(str(n)) == updated or n in done:
+            continue
+        if not st.data["retry"].get("%s#%d" % (repo, n)):  # a waiting retry brings it back when due
+            done.add(n)
+            if not process(a, st, repo, n, mirror, pol, clock):
+                return False
+        processed[str(n)] = updated
+        st.save()  # verdict, finding and progress together
+    return True
+
+
+def warn(st, flag, line, whole):
+    """One digest line when a list first comes back partial; the flag clears once one comes back whole."""
+    if whole:
+        st.data["flags"].pop(flag, None)
+    elif not st.data["flags"].get(flag):
+        st.add(line)
+        st.data["flags"][flag] = True
+
+
+def reconcile(a, st, repo, mirror, pol, clock, done):
+    """Once a run: look back over the OVERLAP before the watermark for pull requests the search index listed
+    late. A bounded check (MAX_PAGE searches at most) that never moves the watermark. None: stop the run."""
+    wm = parse(st.data["watermark"][repo])
+    try:
+        items, whole = listing(a, repo, wm - OVERLAP, wm, clock)
+    except TimeoutError:
+        return None
+    except Exception as e:
+        st.log("%s overlap search: %s" % (repo, e))
+        st.add("ERROR list-failed %s" % repo)
+        return False
+    warn(st, repo + ":overlap-incomplete", "ERROR search-incomplete %s: the look-back list was partial" % repo, whole)
+    return True if judge_all(a, st, repo, mirror, pol, clock, done, items) else None
+
+
+def scan(a, st, repo, mirror, pol, clock, done, cutoff):
+    """Judge one window of updates after the watermark, up to `cutoff`, which is fixed for the whole run so
+    the end does not chase the clock. True: the window is done and the watermark moved, so look again.
+    False: caught up, or search failed. None: stop the run (time or quiet hours).
+
+    The window starts one second after the watermark (everything up to it is done) and halves until one
+    search page holds it, down to a single second; only more than a page inside one second is paged. The
+    watermark moves to the window's end only once every pull request in it is done and the list is whole."""
+    # Whole seconds throughout: search and the watermark both work to the second.
+    lo = parse(st.data["watermark"][repo]) + datetime.timedelta(seconds=1)
+    hi = cutoff
+    if hi < lo:
+        return False
     try:
         while True:
-            items, total, incomplete = search_page(a, repo, wm - OVERLAP, hi, 1, clock)
-            if total <= PER_PAGE or hi - wm <= datetime.timedelta(seconds=1):
+            first = search_page(a, repo, lo, hi, 1, clock)
+            if first[1] <= PER_PAGE or hi <= lo:
                 break
-            hi = wm + datetime.timedelta(seconds=max(1, int((hi - wm).total_seconds()) // 2))
-        # More than a page inside one second is the one case left to paging; it is reported.
-        page = 1
-        while total > PER_PAGE and len(items) < min(total, PER_PAGE * MAX_PAGE) and page < MAX_PAGE:
-            page += 1
-            more, total, inc = search_page(a, repo, wm - OVERLAP, hi, page, clock)
-            items, incomplete = items + more, incomplete or inc
-            if not more:
-                break
+            hi = lo + datetime.timedelta(seconds=int((hi - lo).total_seconds()) // 2)
+        items, whole = listing(a, repo, lo, hi, clock, first)
     except TimeoutError:
         return None
     except Exception as e:
         st.log("%s search: %s" % (repo, e))
         st.add("ERROR list-failed %s" % repo)
         return False
-    whole = not incomplete and len(items) == total <= PER_PAGE * MAX_PAGE
-    if not whole and not st.data["flags"].get(flag):
-        st.add("ERROR search-incomplete %s: GitHub returned a partial list; the watermark waits" % repo)
-        st.data["flags"][flag] = True
-    for n, updated in items:
-        if processed.get(str(n)) == updated or n in done:
-            continue
-        if not st.data["retry"].get("%s#%d" % (repo, n)):  # a waiting retry brings it back when due
-            done.add(n)
-            if not process(a, st, repo, n, mirror, pol, clock):
-                return None
-        processed[str(n)] = updated
-        st.save()  # verdict, finding and progress together
+    warn(st, repo + ":incomplete", "ERROR search-incomplete %s: GitHub returned a partial list; the watermark waits" % repo, whole)
+    if not judge_all(a, st, repo, mirror, pol, clock, done, items):
+        return None
     if not whole:
         st.save()
         return False
-    st.data["flags"].pop(flag, None)
     st.data["watermark"][repo] = iso(hi)
-    st.data["processed"][repo] = {k: v for k, v in processed.items() if v >= iso(hi - OVERLAP)}
+    st.data["processed"][repo] = {k: v for k, v in st.data["processed"][repo].items() if v >= iso(hi - OVERLAP)}
     st.save()
     return True
 
@@ -316,6 +356,7 @@ def cmd_run(a):
     if quiet():
         return 0
     clock, st = Clock(a.budget), State(a)
+    cutoff = (now() - LAG).replace(microsecond=0)  # one end for every repository and window this run
     try:
         pol = policy(a, clock)
     except Exception as e:
@@ -352,16 +393,17 @@ def cmd_run(a):
                 st.save()
         if stop:
             break
-        # Then what changed since the watermark, one window at a time, until caught up or out of time. Every
-        # window moves the watermark at least a second; the cap is a backstop against a loop.
+        # Then the look-back once, and what changed since the watermark, one window at a time, until caught up
+        # or out of time. Every window moves the watermark at least a second; the cap is a backstop.
+        more = reconcile(a, st, repo, mirror, pol, clock, done)
         for _ in range(200):
-            if stop:
-                break
-            more = scan(a, st, repo, mirror, pol, clock, done)
             if more is None:
                 stop = True
-            elif not more:
+            if stop or not more:
                 break
+            more = scan(a, st, repo, mirror, pol, clock, done, cutoff)
+        else:
+            st.log("%s: 200 windows this run; the rest waits for the next" % repo)
         if stop:
             break
     return show(a, st)

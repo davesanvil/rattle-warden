@@ -3,6 +3,7 @@
 """contrib/warden-shadow.py without the network: policy refusal, frozen and bounded digests, ack, cleaning, lock."""
 
 import contextlib
+import datetime
 import fcntl
 import hashlib
 import importlib.util
@@ -105,13 +106,13 @@ class Run(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.saved = {k: getattr(shadow, k) for k in ("quiet", "policy", "mirror_for", "search_page", "detail", "judge")}
+        self.saved = {k: getattr(shadow, k) for k in ("quiet", "policy", "mirror_for", "search_page", "detail", "judge", "now")}
         shadow.quiet = lambda: False
         shadow.policy = lambda a, clock: "p" * 64
         shadow.mirror_for = lambda a, repo, clock: "/nonexistent"
         self.searches, self.details, self.judged = [], [], []
         self.items, self.limit, self.broken = [], None, set()
-        self.incomplete, self.on_search = False, None
+        self.incomplete, self.on_search, self.page_hook = False, None, None
 
         def search_page(a, repo, lo, hi, page, clock):
             self.searches.append((lo, hi, page))
@@ -122,7 +123,10 @@ class Run(unittest.TestCase):
                 self.on_search()
             if self.incomplete:
                 hits = hits[len(hits) // 2:]
-            return hits[(page - 1) * 100:page * 100], len(hits), self.incomplete
+            rows = hits[(page - 1) * 100:page * 100]
+            if self.page_hook:
+                rows = self.page_hook(page, rows)
+            return rows, len(hits), self.incomplete
 
         def detail(a, repo, n, clock):
             self.details.append(n)
@@ -190,7 +194,8 @@ class Run(unittest.TestCase):
         self.run_once()
         data = self.run_once()
         self.assertEqual(data["watermark"]["app"], "2026-12-01T00:00:00Z")
-        self.assertEqual(sum(l.startswith("ERROR search-incomplete") for l in data["queue"]), 1)
+        self.assertEqual(sum(l.startswith("ERROR search-incomplete app: GitHub") for l in data["queue"]), 1)
+        self.assertEqual(sum(l.startswith("ERROR search-incomplete app: the look-back") for l in data["queue"]), 1)
         self.incomplete = False
         data = self.run_once()
         self.assertEqual(sorted(set(self.judged)), [1, 2])
@@ -216,6 +221,54 @@ class Run(unittest.TestCase):
         st.save()
         data = self.run_once()
         self.assertEqual(data["retry"]["app#7"]["tries"], 2)
+
+
+    def fixed_now(self, t):
+        shadow.now = lambda: self.clock[0]
+        self.clock = [shadow.parse(t)]
+
+    def test_ties_that_swap_across_pages_hold_the_watermark(self):
+        # Page 2 repeats a page-1 row in place of #101: 101 rows for 101 PRs, but only 100 distinct.
+        self.items = [(n, "2026-12-20T10:00:00Z") for n in range(1, 102)]
+        self.page_hook = lambda page, rows: [(100, "2026-12-20T10:00:00Z")] if page == 2 else rows
+        data = self.run_once()
+        self.assertLess(data["watermark"]["app"], "2026-12-20T10:00:00Z")  # waits before the tied second
+        self.assertNotIn(101, self.judged)
+        self.assertEqual(sum(l.startswith("ERROR search-incomplete app: GitHub") for l in data["queue"]), 1)
+        self.page_hook = None
+        data = self.run_once()
+        self.assertIn(101, self.judged)
+        self.assertNotIn("app:incomplete", data["flags"])
+
+    def test_dense_ties_inside_the_look_back_do_not_stall_discovery(self):
+        self.fixed_now("2026-12-20T11:00:00Z")
+        self.items = [(n, "2026-12-20T10:50:00Z") for n in range(1, 102)]
+        self.run_once()
+        self.assertEqual(sorted(set(self.judged)), list(range(1, 102)))
+        self.searches, self.judged = [], []
+        self.clock[0] = shadow.parse("2026-12-20T12:00:00Z")
+        self.items.append((102, "2026-12-20T11:30:00Z"))
+        self.run_once()
+        self.assertEqual(self.judged, [102])
+        self.assertLessEqual(len(self.searches), 6, self.searches)
+
+    def test_the_run_end_is_fixed_while_searches_take_time(self):
+        self.fixed_now("2026-12-20T11:00:00Z")
+
+        def tick():
+            self.clock[0] += datetime.timedelta(seconds=1.1)
+        self.on_search = tick
+        data = self.run_once()
+        self.assertLessEqual(len(self.searches), 2, self.searches)
+        self.assertEqual(data["watermark"]["app"], "2026-12-20T10:55:00Z")
+
+    def test_windows_start_after_the_watermark_and_reach_a_single_second(self):
+        self.fixed_now("2026-12-20T11:00:00Z")
+        self.items = [(n, "2026-12-20T10:00:00Z") for n in range(1, 102)] + [(500, "2026-12-20T10:00:01Z")]
+        self.run_once()
+        self.assertEqual(sorted(set(self.judged)), list(range(1, 102)) + [500])
+        forward = [s for s in self.searches if s[0] > shadow.parse("2026-12-01T00:00:00Z")]
+        self.assertTrue(any(lo == hi for lo, hi, _ in forward), forward)
 
 
 if __name__ == "__main__":
