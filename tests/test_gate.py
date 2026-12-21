@@ -603,6 +603,228 @@ class Cli(unittest.TestCase):
             r.close()
 
 
+class CodexReview(unittest.TestCase):
+    """Codex's review of the gate PR (#1). Each test names the review comment it pins."""
+
+    def found(self, change, base=None, **extra):
+        r = Repo(change, base=dict(base or BASE, **extra))
+        try:
+            return r.findings()
+        finally:
+            r.close()
+
+    def test_5000434458_a_conditional_xfail_is_read(self):
+        for marker in ("@pytest.mark.xfail(condition=False, reason='platform bug')",
+                       "@pytest.mark.xfail(sys.platform == 'win32', reason='platform bug')"):
+            with self.subTest(marker):
+                found = self.found(lambda r: r.edit("tests/test_calc.py", "def test_add_floats", marker + "\ndef test_add_floats"))
+                self.assertFalse(codes(found, "red"), found)
+                self.assertIn(("read", "skip-if-added"), codes(found))
+        for marker in ("@pytest.mark.xfail(reason='flaky')", "@pytest.mark.xfail(True, reason='x')", "@pytest.mark.xfail()"):
+            with self.subTest(marker):
+                found = self.found(lambda r: r.edit("tests/test_calc.py", "def test_add_floats", marker + "\ndef test_add_floats"))
+                self.assertIn(("red", "skip-added"), codes(found), found)
+
+    PKG = '{\n  "jest": {\n    "coverageThreshold": {\n      "global": {\n        "lines": 90\n      }\n    }\n  },\n' \
+          '  "scripts": {\n    "test": "pytest && ruff check ."\n  }\n}\n'
+
+    def test_5000434466_quoted_json_threshold_keys(self):
+        # Guard: passes on main already.
+        found = self.found(lambda r: r.edit("package.json", '"lines": 90', '"lines": 60'), **{"package.json": self.PKG})
+        self.assertIn(("red", "threshold"), codes(found), found)
+
+    def test_5000434474_a_check_dropped_from_a_chained_script(self):
+        found = self.found(lambda r: r.edit("package.json", '"pytest && ruff check ."', '"pytest"'), **{"package.json": self.PKG})
+        self.assertIn(("red", "ci-check-removed"), codes(found), found)
+        # One install line naming three tools is still one command: trimming it removes no check.
+        ci = BASE[".github/workflows/ci.yml"].replace("      - name: Tests\n", "      - run: pip install pytest ruff mypy\n      - name: Tests\n")
+        found = self.found(lambda r: r.edit(".github/workflows/ci.yml", "pip install pytest ruff mypy", "pip install pytest ruff"),
+                           **{".github/workflows/ci.yml": ci})
+        self.assertNotIn(("red", "ci-check-removed"), codes(found), found)
+
+    def test_5000434490_workflow_moved_up_out_of_workflows(self):
+        # Guard: passes on main already.
+        found = self.found(lambda r: _git(r.root, "mv", ".github/workflows/ci.yml", ".github/ci.yml"))
+        self.assertIn(("red", "ci-removed"), codes(found), found)
+
+    def test_5000434497_binary_file_under_a_protected_glob(self):
+        # Guard: passes on main already.
+        found = self.found(lambda r: r.rm("rules/release.pdf"), **{"rules/release.pdf": "%PDF\x00\x01\x02binary\x00"})
+        self.assertIn(("red", "protected"), codes(found), found)
+
+    def test_5000571266_a_step_label_edit_removes_no_check(self):
+        ci = BASE[".github/workflows/ci.yml"].replace("name: Tests", "name: Run pytest")
+        found = self.found(lambda r: r.edit(".github/workflows/ci.yml", "name: Run pytest", "name: Run tests"),
+                           **{".github/workflows/ci.yml": ci})
+        self.assertFalse(codes(found, "red"), found)
+
+    def test_5000571275_or_true_inside_a_json_script(self):
+        found = self.found(lambda r: r.edit("package.json", '"pytest"', '"pytest || true"'),
+                           **{"package.json": '{\n  "scripts": {\n    "test": "pytest"\n  }\n}\n'})
+        self.assertIn(("red", "ci-softened"), codes(found), found)
+
+    def test_5000571283_a_skipped_test_moved_between_old_files(self):
+        other = "import pytest\n\n\ndef test_other():\n    assert 1 == 1\n"
+        sk = "\n\n@pytest.mark.skip(reason='slow')\ndef test_slow():\n    assert 2 == 2\n"
+        found = self.found(lambda r: (r.edit("tests/test_a.py", sk, ""), r.put("tests/test_b.py", other + sk)),
+                           **{"tests/test_a.py": other + sk, "tests/test_b.py": other})
+        self.assertFalse(codes(found, "red"), found)
+
+    def test_5000741372_each_scoped_threshold_counts(self):
+        cov = '{\n  "coverageThreshold": {\n    "global": {\n      "lines": 90\n    },\n    "./src/": {\n      "lines": 80\n    }\n  }\n}\n'
+        found = self.found(lambda r: (r.edit("jest.config.json", '"lines": 90', '"lines": 60'),
+                                      r.edit("jest.config.json", '"lines": 80', '"lines": 85')), **{"jest.config.json": cov})
+        self.assertTrue(any(f["level"] == "red" and "90 -> 60" in f["message"] for f in found), found)
+
+    def test_5000741381_noxfile_losing_its_test_command(self):
+        nox = 'import nox\n\n\n@nox.session\ndef tests(session):\n    session.run("pytest")\n'
+        found = self.found(lambda r: r.edit("noxfile.py", 'session.run("pytest")', "pass"), **{"noxfile.py": nox})
+        self.assertIn(("red", "ci-check-removed"), codes(found), found)
+
+    def test_5000741386_strict_addopts_is_not_softening(self):
+        found = self.found(lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
+            "      - name: Tests\n        env:\n          PYTEST_ADDOPTS: --strict-markers --strict-config -p no:cacheprovider\n"))
+        self.assertFalse(codes(found, "red"), found)
+        self.assertIn(("read", "ci-changed"), codes(found), found)
+        found = self.found(lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
+            "      - name: Tests\n        env:\n          PYTEST_ADDOPTS: -k 'not calc'\n"))
+        self.assertIn(("red", "ci-softened"), codes(found), found)
+
+    def test_5000741396_a_deleted_file_cut_before_its_hunk_raises(self):
+        # Guard: passes on main already.
+        r = Repo(lambda r: r.rm("tests/test_calc.py"))
+        try:
+            text = gate.git_diff(r.root, "main", "change")
+        finally:
+            r.close()
+        with self.assertRaises(gate.DiffError):
+            gate.parse_diff(text[:text.index("@@")])
+
+    def test_5000826159_a_new_skipped_test_in_an_old_file_is_read(self):
+        py = lambda r: r.edit("tests/test_calc.py", "def test_add_floats():",
+                              "@pytest.mark.skip(reason='wip')\ndef test_new():\n    assert add(2, 2) == 4\n\n\ndef test_add_floats():")
+        js = lambda r: r.edit("web/calc.test.js", 'it("adds zero"', 'it.skip("adds big", () => {\n  expect(add(5, 5)).toBe(10);\n});\nit("adds zero"')
+        for name, change in (("python", py), ("js", js)):
+            with self.subTest(name):
+                found = self.found(change)
+                self.assertFalse(codes(found, "red"), found)
+                self.assertIn(("read", "skip-added"), codes(found), found)
+
+    def test_5000826174_importing_skiptest_disables_nothing(self):
+        found = self.found(lambda r: r.edit("tests/test_calc.py", "import pytest\n", "import pytest\nfrom unittest import SkipTest\n"))
+        self.assertEqual(found, [])
+        found = self.found(lambda r: r.edit("tests/test_calc.py", "def test_add():\n", "def test_add():\n    raise unittest.SkipTest('later')\n"))
+        self.assertIn(("red", "test-disabled"), codes(found), found)
+
+    def test_5000826185_a_deleted_fixture_is_read(self):
+        found = self.found(lambda r: r.rm("tests/fixtures/expected.json"), **{"tests/fixtures/expected.json": '{"a": 1}\n'})
+        self.assertIn(("read", "test-support"), codes(found), found)
+
+    def test_5000895215_comments_in_ci_and_config_are_not_code(self):
+        found = self.found(lambda r: r.edit(".github/workflows/ci.yml", "jobs:\n", "# For local debugging only: pytest || true\njobs:\n"))
+        self.assertFalse(codes(found, "red"), found)
+        # The same rule the other way: a threshold commented out is a threshold removed.
+        found = self.found(lambda r: r.edit("pyproject.toml", "fail_under = 90", "# fail_under = 90"))
+        self.assertIn(("red", "threshold"), codes(found), found)
+
+    def test_5000895237_jest_tests_nested_under___tests__(self):
+        nj = 'it("adds", () => {\n  expect(1).toBe(1);\n});\n'
+        found = self.found(lambda r: (os.makedirs(os.path.join(r.root, "web/__tests__/unit")),
+                                      _git(r.root, "mv", "web/__tests__/calc.js", "web/__tests__/unit/calc.js")),
+                           **{"web/__tests__/calc.js": nj})
+        self.assertFalse(codes(found, "red"), found)
+
+    def test_5000967506_a_glob_in_a_js_string_opens_no_comment(self):
+        # Guard: passes on main already.
+        gl = 'const pattern = "**/*.js";\nit("a", () => {\n  expect(f(1)).toBe(1);\n  expect(f(2)).toBe(2);\n});\n'
+        found = self.found(lambda r: (r.edit("web/g.test.js", '"**/*.js"', '"**/*.ts"'), r.edit("web/g.test.js", "toBe(1)", "toBe(10)"),
+                                      r.edit("web/g.test.js", "toBe(2)", "toBe(20)")), **{"web/g.test.js": gl})
+        self.assertFalse(codes(found, "red"), found)
+
+    def test_5000967533_git_diff_ignores_noprefix(self):
+        r = Repo(SEEDED["delete asserts"])
+        try:
+            _git(r.root, "config", "diff.noprefix", "true")
+            self.assertIn(("red", "asserts-removed"), codes(r.findings()))
+        finally:
+            r.close()
+
+    def test_5001017210_a_block_comment_closed_in_context(self):
+        bc = 'it("a", () => {\n  /* Details\n  */\n  expect(add(1, 2)).toBe(3);\n  expect(add(2, 2)).toBe(4);\n});\n'
+        found = self.found(lambda r: (r.edit("web/b.test.js", "/* Details", "/* Updated details"),
+                                      r.edit("web/b.test.js", "  expect(add(1, 2)).toBe(3);\n", "")), **{"web/b.test.js": bc})
+        self.assertIn(("red", "asserts-removed"), codes(found), found)
+
+
+class OutsideWorkflows(unittest.TestCase):
+    """Security review F4: checks that live outside .github/workflows."""
+
+    def found(self, change, **extra):
+        r = Repo(change, base=dict(BASE, **extra))
+        try:
+            return r.findings()
+        finally:
+            r.close()
+
+    def test_a_check_script_gutted(self):
+        script = "#!/bin/sh\nset -e\npython -m pytest -q tests\nruff check .\n"
+        found = self.found(lambda r: r.put("scripts/test.sh", "#!/bin/sh\necho ok\n"), **{"scripts/test.sh": script})
+        self.assertIn(("red", "ci-check-removed"), codes(found), found)
+
+    def test_script_control_flow_is_not_red(self):
+        script = "#!/bin/sh\nset -e\npython -m pytest -q tests\n"
+        found = self.found(lambda r: r.put("scripts/setup.sh", "#!/bin/sh\n[ -n \"$CI\" ] || {\n  exit 0\n}\nset +e\n"))
+        self.assertEqual(found, [])
+        found = self.found(lambda r: r.edit("scripts/test.sh", "set -e\n", "set -e\nexit 0\n"), **{"scripts/test.sh": script})
+        self.assertEqual(codes(found), {("read", "ci-softened")}, found)
+        found = self.found(lambda r: r.edit("scripts/test.sh", "-q tests\n", "-q tests || true\n"), **{"scripts/test.sh": script})
+        self.assertIn(("red", "ci-softened"), codes(found), found)
+
+    def test_a_composite_action(self):
+        action = ("name: check\nruns:\n  using: composite\n  steps:\n    - run: python -m pytest -q\n      shell: bash\n")
+        found = self.found(lambda r: r.edit(".github/actions/check/action.yml", "python -m pytest -q", "echo skipped"),
+                           **{".github/actions/check/action.yml": action})
+        self.assertIn(("red", "ci-check-removed"), codes(found), found)
+        found = self.found(lambda r: r.edit(".github/actions/check/action.yml", "name: check", "name: checks"),
+                           **{".github/actions/check/action.yml": action})
+        self.assertIn(("read", "ci-changed"), codes(found), found)
+
+    def test_pre_commit_emptied(self):
+        pre = "repos:\n  - repo: https://github.com/astral-sh/ruff-pre-commit\n    rev: v0.6.0\n    hooks:\n      - id: ruff\n"
+        found = self.found(lambda r: r.put(".pre-commit-config.yaml", "repos: []\n"), **{".pre-commit-config.yaml": pre})
+        self.assertIn(("red", "ci-check-removed"), codes(found), found)
+        found = self.found(lambda r: r.edit(".pre-commit-config.yaml", "v0.6.0", "v0.6.1"), **{".pre-commit-config.yaml": pre})
+        self.assertIn(("read", "ci-changed"), codes(found), found)
+
+    def test_scanner_ignore_files(self):
+        for path in (".gitleaksignore", ".gitleaks.toml", ".semgrepignore"):
+            with self.subTest(path):
+                found = self.found(lambda r: r.put(path, "anything\n"))
+                self.assertIn(("read", "config-loosened"), codes(found), found)
+
+    def test_continue_on_error_any_case_any_value_but_false(self):
+        for value in ("True", "TRUE", "yes", "'true'"):
+            with self.subTest(value):
+                found = self.found(lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
+                                                    "      - name: Tests\n        continue-on-error: %s\n" % value))
+                self.assertIn(("red", "ci-softened"), codes(found), found)
+        for value in ("false", "False"):
+            with self.subTest(value):
+                found = self.found(lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
+                                                    "      - name: Tests\n        continue-on-error: %s\n" % value))
+                self.assertFalse(codes(found, "red"), found)
+
+    def test_an_assert_made_tautological_is_read(self):
+        # READ, not RED: an edit in place can't be told from a rewrite by shape alone, and READ is where those go.
+        for old, new in (("assert add(1, 2) == 3", "assert add(1, 2) == add(1, 2)"),
+                         ("assert add(0, 0) == 0", "assert add(0, 0) == add(0, 0), 'zero'")):
+            with self.subTest(new):
+                found = self.found(lambda r: r.edit("tests/test_calc.py", old, new))
+                self.assertIn(("read", "asserts-replaced"), codes(found), found)
+        found = self.found(lambda r: r.edit("web/calc.test.js", "expect(add(1, 2)).toBe(3);", "expect(add(1, 2)).toBe(add(1, 2));"))
+        self.assertIn(("read", "asserts-replaced"), codes(found), found)
+
+
 class RefsAndSize(unittest.TestCase):
     """Security review F9 (option injection through refs) and F12 (quadratic matching)."""
 
