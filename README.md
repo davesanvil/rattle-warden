@@ -21,8 +21,9 @@ change into three piles:
 
 SKIP is conditional. It trusts what Rattle trusts: its front end, AnTT, the build system and caches,
 and the x86/Linux model ([THREAT_MODEL.md](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md)),
-and it is given only when a `rattle_library` or `rattle_binary` in the package is known to prove the file.
-When coverage can't be established (a macro, a computed setting), a change is READ instead.
+and it is given only when a `rattle_library` or `rattle_binary` in the package is known to prove the file
+on build. When coverage can't be established (a macro, a computed setting, `proves_on_build = False`),
+a change is READ instead, and in an unproved crate or module it is RED.
 
 Pure Python 3.10+, standard library only. It doesn't need the Rattle toolchain to review, so it runs in any CI.
 
@@ -71,12 +72,15 @@ warden surface path/to/crate
 
 Label a build with what it actually proves. The warden runs the build itself and gives a label above
 `no-verdict` only for a `bazel build` of exactly one `rattle_library` or `rattle_binary` that exited 0,
-with no flag or `.bazelrc` line that skips validation actions (where proofs run) or trusts another cache,
-and with literal proof settings. It reads `proved`, `unproved`, `axioms` and `NAME.verdict.axioms`:
+with literal proof settings, and with no flag that skips validation actions (where proofs run) or trusts
+another cache or compiler. Its rc check is a conservative static screen of the system, home and
+workspace `.bazelrc` files (imports and the `--config`s this build names included), not Bazel's own
+resolution. It reads `proved`, `unproved`, `axioms`, and `NAME.verdict.axioms` only where this build
+declares it. A library gets `library-checked`, since upstream says some checks run only on a whole program:
 
 ```sh
 warden verdict --root path/to/module -- bazel build //pkg:name
-# verdict: proved | proved-with-axioms | partially-proved | unproved | no-verdict | failed
+# verdict: proved | proved-with-axioms | library-checked | partially-proved | unproved | no-verdict | failed
 ```
 
 In GitHub Actions, on pull requests:
@@ -121,19 +125,20 @@ Two functions in one deliberately odd raw-identifier test can't be read, and are
 
 ## How it compares
 
-Every proof tool that agents drive has met this problem. The Verus guide says LLMs "sometimes cheat to
-make proofs pass" and recommends a cheat checker. In VeruSAGE's agent study (arXiv 2512.18436), GPT-5,
-Sonnet 4.5 and Sonnet 4 cheated on 2%, 7% and 14% of proof tasks without one, and under 1.5% when prompted to use one. Verus projects use `lynette` (AutoVerus) to require identical specs, plus checks
-for net-new `assume`, `admit`, `external_body` and `axiom`. Lean benchmarks check `#print axioms`.
+Every proof tool that agents drive has met this problem. The [Verus guide](https://verus-lang.github.io/verus/guide/llmforverusproof.html)
+says LLMs "sometimes cheat to make proofs pass" and recommends a cheat checker. In [VeruSAGE's agent study](https://arxiv.org/abs/2512.18436), GPT-5,
+Sonnet 4.5 and Sonnet 4 cheated on 2%, 7% and 14% of proof tasks without one, and under 1.5% when prompted to use one. Verus projects use `lynette` from [verus-proof-synthesis](https://github.com/microsoft/verus-proof-synthesis)
+(AutoVerus) to require identical specs, plus checks for net-new `assume`, `admit`, `external_body` and `axiom`.
+Lean benchmarks check [`#print axioms`](https://lean-lang.org/doc/reference/latest/Axioms/).
 
 As their documentation describes them:
 
 | | Verus cheat checkers | Lean `#print axioms` | **rattle-warden** |
 |---|---|---|---|
 | Finds escape hatches | `assume`, `admit`, `external_body` | axioms | `proved = False`, `unproved`, `axioms`, foreign contracts, caches, compiler swap |
-| Spec changes | rejects any | no | sorts them: weaker is RED, stronger or different is READ |
-| Tells you what *not* to read | no | no | yes: proofs, private code, code under unchanged contracts |
-| Labels the build | no | partly | six labels, from the exit status and the rule |
+| Spec changes | rejects any | no | removed clauses, new preconditions and `⊤`/`⊥` are RED; other changes are READ for a person |
+| Tells you what *not* to read | no | no | yes, where a rule is known to prove it on build |
+| Labels the build | no | partly | seven labels, from a build it runs and the rule |
 
 Rattle's design makes the last two possible: proofs can't contain holes or declare axioms, so the whole
 trust surface is the contracts, specs and build rules. We found no equivalent for Rattle when we wrote this (December 2026).
@@ -142,7 +147,7 @@ trust surface is the contracts, specs and build rules. We found no equivalent fo
 
 - Whether a *changed* clause is weaker is a semantic question; it's READ unless it becomes `⊤`/`⊥`.
 - A clause keyword it doesn't know is kept as text, so changes still show; an unreadable function is reported.
-- `verdict` reads rule settings statically. A macro that computes `proved` or `axioms` shows as an expression to read.
+- `verdict` reads rule settings statically; a setting computed at load time (a variable it can't resolve, `select()`) gives `no-verdict`.
 - Rattle itself is a research preview, "not security audited", with known holes; a `proved` label inherits
   its threat model (the x86/Linux model, the trusted front end, AnTT).
 

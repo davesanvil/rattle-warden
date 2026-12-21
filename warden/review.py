@@ -92,11 +92,12 @@ class Side:
         return self._build[crate]
 
     def coverage(self, crate):
-        """(covered, unproved modules) for a crate. covered is True only when a rule is known to prove it.
+        """(covered, unproved modules) for a crate. covered is True only when a rule is known to prove it on build.
 
-        True: a rattle_library or rattle_binary in the package proves its sources (every rule there
-        takes the package's src/). False: every such rule says proved = False. None: no such rule,
-        or a setting is computed, so coverage can't be established and nothing gets SKIP for it.
+        True: a rattle_library or rattle_binary in the package proves its sources when it builds (every
+        rule there takes the package's src/). False: every such rule says proved = False. None: no such
+        rule, a computed setting, or proofs deferred with proves_on_build = False (proofs.bzl then
+        leaves the theorem to a theorem_test or a verdict), so nothing gets SKIP for coverage.
         """
         rules = [r for r in self.build(crate).values() if r["func"] in CRATE_RULES and isinstance(r["kwargs"].get("name"), str)]
         if not rules:
@@ -104,13 +105,18 @@ class Side:
         unproved = set()
         for r in rules:
             kw = r["kwargs"]
-            if "**" in kw or _computed(kw.get("proved")) or _computed(kw.get("unproved")):
+            if "**" in kw or any(_computed(kw.get(k)) for k in ("proved", "proves_on_build", "unproved", "unproved_tests")):
                 return None, set()
             for key in ("unproved", "unproved_tests"):
                 v = kw.get(key)
                 if isinstance(v, (list, tuple)):
                     unproved.update(x for x in v if isinstance(x, str))
-        return any(r["kwargs"].get("proved", True) is not False for r in rules), unproved
+        proving = [r for r in rules if r["kwargs"].get("proved", True) is not False]
+        if not proving:
+            return False, unproved
+        if all(r["kwargs"].get("proves_on_build", True) is False for r in proving):
+            return None, unproved
+        return True, unproved
 
 
 CRATE_RULES = ("rattle_library", "rattle_binary")
@@ -118,6 +124,17 @@ CRATE_RULES = ("rattle_library", "rattle_binary")
 
 def _computed(v):
     return isinstance(v, dict) and "expr" in v
+
+
+def _by_coverage(covered, path, where, line, skip_code, skip_msg):
+    """The one rule for everything that would be SKIP: only when a proof is known to cover it."""
+    if covered is True:
+        return finding(SKIP, skip_code, path, "%s: %s" % (where, skip_msg), line)
+    if covered is None:
+        return finding(READ, "unknown-coverage", path,
+                       "%s: changed, and no rule here is known to prove it on build; check the BUILD file" % where, line)
+    return finding(RED, "uncovered-code", path,
+                   "%s: changed in code that no proof covers (proved = False or an unproved module)" % where, line)
 
 
 def _clause_key(c):
@@ -147,12 +164,8 @@ def _review_fn(path, before, after, covered):
         if before and after and _same(before, after):
             return out
         effects = _effects(before) != _effects(after)
-        if covered is False:
-            out.append(finding(RED, "uncovered-code", path,
-                               "%s: changed in code that no proof covers (proved = False or an unproved module)" % where, line))
-        elif covered is None:
-            out.append(finding(READ, "unknown-coverage", path,
-                               "%s: changed, and no rule here is known to prove it; check the BUILD file" % where, line))
+        if covered is not True:
+            out.append(_by_coverage(covered, path, where, line, "internal", ""))
         elif effects:
             # Callers' proofs still check the contract, but termination and effect marks can travel to them.
             out.append(finding(READ, "internal-effects", path, "%s: internal, but when it ends or what it does changed" % where,
@@ -162,9 +175,12 @@ def _review_fn(path, before, after, covered):
         return out
 
     if before is None:
-        level = READ if after["clauses"] else SKIP
-        out.append(finding(level, "new-promise", path, "%s: new public function%s" %
-                           (where, "; read its contract" if after["clauses"] else " with no contract"), line, None, _show(after)))
+        if after["clauses"]:
+            out.append(finding(READ, "new-promise", path, "%s: new public function; read its contract" % where,
+                               line, None, _show(after)))
+        else:
+            out.append(_by_coverage(covered, path, where, line, "new-promise", "new public function with no contract"))
+            out[-1]["code"] = "new-promise" if out[-1]["level"] == SKIP else out[-1]["code"]
         out[-1]["_fn"] = after
         return out
     if after is None:
@@ -234,12 +250,7 @@ def _review_fn(path, before, after, covered):
         out.append(finding(level, "clause-changed", path, "%s: `%s` %s" % (where, name, msg), line, old, new))
 
     if not out and before["body"] != after["body"]:
-        if covered is True:
-            out.append(finding(SKIP, "code", path, "%s: code changed under the same contract; the proof checks it" % where, line))
-        elif covered is None:
-            out.append(finding(READ, "unknown-coverage", path, "%s: code changed, and no rule here is known to prove it" % where, line))
-        else:
-            out.append(finding(RED, "uncovered-code", path, "%s: code changed and no proof covers it" % where, line))
+        out.append(_by_coverage(covered, path, where, line, "code", "code changed under the same contract; the proof checks it"))
     return out
 
 
@@ -293,7 +304,7 @@ def _review_rt(path, base, head, covered):
             out.append(finding(READ, "item", path, "public %s %s; contracts may name it" % (key, what), item["line"],
                                a and a["text"], b and b["text"]))
         else:
-            out.append(finding(SKIP, "item", path, "internal %s changed" % key, item["line"]))
+            out.append(_by_coverage(covered, path, "internal " + key, item["line"], "item", "changed; code that uses it is proved"))
     olds = {f["id"]: f for f in old["functions"]}
     news = {f["id"]: f for f in new["functions"]}
     for fid in sorted(set(olds) | set(news), key=lambda k: (news.get(k) or olds.get(k))["line"]):
@@ -308,7 +319,7 @@ def _text_diff(old, new, limit=60):
     return "\n".join(lines)
 
 
-def _review_antt(path, role, base, head):
+def _review_antt(path, role, base, head, covered):
     out = []
     old, new = base.text(path), head.text(path)
     added = sorted(set(rattle.antt_axioms(new)) - set(rattle.antt_axioms(old)))
@@ -316,7 +327,7 @@ def _review_antt(path, role, base, head):
         out.append(finding(RED, "axiom-declared", path, "declares axiom%s %s; a proof may now assume %s" %
                            ("s" if len(added) > 1 else "", ", ".join(added), "them" if len(added) > 1 else "it")))
     if role == "proof":
-        out.append(finding(SKIP, "proof", path, "proof changed; AnTT checks it"))
+        out.append(_by_coverage(covered, path, "proof", None, "proof", "changed; AnTT checks it when the build passes"))
     else:
         what = "spec" if role == "spec" else "AnTT library"
         out.append(finding(READ, "spec", path, "%s changed; contracts mean what this file says" % what, None, None,
@@ -414,17 +425,15 @@ def review(base_tree, head_tree):
                 crate = _crate_dir(path, side.files)
                 role, rel = _role(path, crate) if crate is not None else ("other", path)
                 if path.endswith(".antt"):
-                    findings.extend(_review_antt(path, role, base, head))
+                    covered = head.coverage(crate)[0] if crate is not None else None
+                    findings.extend(_review_antt(path, role, base, head, covered))
                 elif path.endswith((".rt", ".rs")):
                     covered = _covered(head, crate, role, rel)
                     if path.endswith(".rt"):
                         findings.extend(_review_rt(path, base, head, covered))
-                    elif covered is True:
-                        findings.append(finding(SKIP, "rust-dialect", path, "Rust-dialect file changed; proved memory safe only"))
-                    elif covered is None:
-                        findings.append(finding(READ, "unknown-coverage", path, "Rust-dialect file changed; no rule here is known to prove it"))
                     else:
-                        findings.append(finding(RED, "uncovered-code", path, "Rust-dialect file changed and no proof covers it"))
+                        findings.append(_by_coverage(covered, path, "Rust-dialect file", None, "rust-dialect",
+                                                     "changed; proved memory safe only"))
         except Exception as e:  # never let one bad file hide the rest
             findings.append(finding(READ, "unread", path, "could not review this file (%s: %s); review it by hand" % (type(e).__name__, e)))
     findings = _match_moves(findings, head)
@@ -469,8 +478,8 @@ def _match_moves(findings, head):
         for f in moved:
             f["message"] += " (moved from %s)" % old["path"]
         if not moved:
-            moved = [finding(SKIP, "moved", new["path"], "fn %s moved from %s with the same contract" %
-                             (new["_fn"]["id"], old["path"]), new.get("line"))]
+            moved = [_by_coverage(_covered(head, crate, role, rel), new["path"], "fn " + new["_fn"]["id"], new.get("line"),
+                                  "moved", "moved from %s with the same contract" % old["path"])]
         drop.update((id(old), id(new)))
         extra.extend(moved)
     return [f for f in findings if id(f) not in drop] + extra

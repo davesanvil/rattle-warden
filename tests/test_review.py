@@ -252,6 +252,26 @@ class Mutations(unittest.TestCase):
         self.edit("src/limits.rt", "if x > hi { hi } else { x }", "x.min(hi)")
         self.assertEqual([(f["level"], f["code"]) for f in self.run_review()], [("read", "unknown-coverage")])
 
+    def test_deferred_proofs_are_not_skip(self):
+        for side in (self.base, self.head):
+            with open(os.path.join(side, "BUILD.bazel"), "w") as f:
+                f.write('rattle_library(name = "ledger", proves_on_build = False)\n')
+        self.edit("src/limits.rt", "if x > hi { hi } else { x }", "x.min(hi)")
+        self.edit("proofs/Lib.antt", "(auto)", "(auto, drop_next)")
+        self.assertEqual(sorted((f["level"], f["code"]) for f in self.run_review()),
+                         [("read", "unknown-coverage"), ("read", "unknown-coverage")])
+
+    def test_nothing_is_skip_in_an_unproved_crate(self):
+        for side in (self.base, self.head):
+            with open(os.path.join(side, "BUILD.bazel"), "w") as f:
+                f.write('rattle_library(name = "ledger", proved = False)\n')
+        self.edit("src/limits.rt", "pub fn clamp", "pub fn floor(x: u64) -> u64 { x }\n\n#[total]\npub fn clamp")
+        self.edit("src/lib.rt", "pub const CAP: u64 = 1_000_000;", "pub const CAP: u64 = 1_000_000;\nconst LOW: u64 = 1;")
+        self.edit("proofs/Lib.antt", "(auto)", "(auto, drop_next)")
+        levels = {(f["level"], f["code"]) for f in self.run_review()}
+        self.assertNotIn("skip", {lvl for lvl, _ in levels})
+        self.assertIn(("red", "uncovered-code"), levels)
+
     def test_unreadable_build_is_red(self):
         self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",,')
         self.assertFinding("red", "unread")

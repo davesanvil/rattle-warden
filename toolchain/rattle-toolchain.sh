@@ -34,6 +34,19 @@ preflight() {
   # reports about 31 GiB after the kernel's share, so the floor is 30.
   mem_gib=$(( $(docker info -f '{{.MemTotal}}') / 1073741824 ))
   (( mem_gib >= 30 )) || { echo "FAIL: Docker sees ${mem_gib} GiB; bootstrapping needs a 32 GiB machine"; ok=0; }
+  # A --memory limit in DOCKER_RUN_ARGS caps the container below what the daemon has.
+  local limit
+  limit=$(printf '%s\n' "${run_args[@]}" | sed -n 's/^--memory=\([0-9]*\)[gG]$/\1/p; s/^-m=\{0,1\}\([0-9]*\)[gG]$/\1/p' | tail -1)
+  if [[ -n $limit ]] && (( limit < 30 )); then echo "FAIL: DOCKER_RUN_ARGS limits the container to ${limit} GiB"; ok=0; fi
+  if grep -Eq '^(--memory|-m)(=|$)' <<< "$(printf '%s\n' "${run_args[@]}")" && [[ -z $limit ]]; then
+    echo "FAIL: give the --memory limit in DOCKER_RUN_ARGS as --memory=NNg so it can be checked"; ok=0
+  fi
+  # On a local daemon, the memory free right now is the headroom the build actually gets.
+  if [[ -z ${DOCKER_HOST:-} ]]; then
+    local avail_gib
+    avail_gib=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
+    (( avail_gib >= 28 )) || { echo "FAIL: only ${avail_gib} GiB free now; stop other work first"; ok=0; }
+  fi
   root=$(docker info -f '{{.DockerRootDir}}')
   if [[ -d $root ]]; then
     disk_gib=$(df -Pk "$root" | awk 'NR == 2 {print int($4 / 1048576)}')
@@ -58,11 +71,18 @@ head=$(git rev-parse HEAD)
 if [[ $RATTLE_REF =~ ^[0-9a-f]{40}$ && $head != "$RATTLE_REF" ]]; then
   echo "checked out $head, not the requested $RATTLE_REF"; exit 1
 fi
-{
-  echo "rattle: $head"
-  echo "bazelisk: $(sha256sum /usr/local/bin/bazel | cut -d" " -f1)"
-  rustup --version
-} | tee /work/versions.txt
+# Bazel at the version rattle names, checked against the SHA-256 that Bazel publishes beside it.
+version=$(cat rattle/.bazelversion)
+url=https://github.com/bazelbuild/bazel/releases/download/$version/bazel-$version-linux-x86_64
+mkdir -p /work/bin
+curl -fsSL -o /work/bin/bazel.part "$url"
+want=$(curl -fsSL "$url.sha256" | cut -d" " -f1)
+[[ $want =~ ^[0-9a-f]{64}$ ]]
+echo "$want  /work/bin/bazel.part" | sha256sum -c -
+chmod +x /work/bin/bazel.part
+mv /work/bin/bazel.part /work/bin/bazel
+rustup_version=$(rustup --version 2>/dev/null)
+printf "rattle %s\nbazel %s sha256 %s\n%s\n" "$head" "$version" "$want" "$rustup_version" | tee /work/versions.txt
 cd antt
 rustup target add x86_64-unknown-linux-musl
 cd ../rattle

@@ -20,6 +20,7 @@ class Verdict(unittest.TestCase):
                          'rattle_binary(name = "loose", proved = False)\n'
                          'rattle_binary(name = "classic", axioms = ["Prim.Axiom.lem"])\n'
                          'rattle_library(name = "partial", unproved = ["mem-unproved"])\n'
+                         'rattle_library(name = "lib")\n'
                          'rattle_library(name = "lazy", proves_on_build = False)\n'
                          'rattle_library(name = "picked", proved = select({"//x": False}))\n'
                          'rattle_join(name = "joined", crate = ":app", image = ":img")\n')
@@ -72,6 +73,34 @@ class Verdict(unittest.TestCase):
     def test_rc_file_that_skips_proofs(self):
         with open(os.path.join(self.root, ".bazelrc"), "w") as f:
             f.write("build --norun_validations\n")
+        self.assertEqual(self.label_of("//app:app"), "no-verdict")
+
+    def test_library_is_not_a_program_verdict(self):
+        self.assertEqual(self.label_of("//app:lib"), "library-checked")
+
+    def test_stale_sidecar_is_ignored(self):
+        out = os.path.join(self.root, "bazel-bin", "app")
+        os.makedirs(out)
+        for name in ("lib", "app"):
+            with open(os.path.join(out, name + ".verdict.axioms"), "w") as f:
+                f.write("Prim.Axiom.lem\n")
+        self.assertEqual(self.label_of("//app:lib"), "library-checked")
+        self.assertEqual(self.label_of("//app:app"), "proved")
+
+    def test_declared_sidecar_must_exist(self):
+        self.assertEqual(self.label_of("//app:classic"), "no-verdict")
+
+    def test_rc_comments_and_unused_configs_are_ignored(self):
+        with open(os.path.join(self.root, ".bazelrc"), "w") as f:
+            f.write("# build --disk_cache=/x\nbuild --keep_going # not --disk_cache\nbuild:shared --disk_cache=/x\n")
+        self.assertEqual(self.label_of("//app:app"), "proved")
+        self.assertEqual(self.label_of("//app:app", extra=("--config=shared",)), "no-verdict")
+
+    def test_rc_imports_are_followed(self):
+        with open(os.path.join(self.root, ".bazelrc"), "w") as f:
+            f.write("try-import %workspace%/user.bazelrc\n")
+        with open(os.path.join(self.root, "user.bazelrc"), "w") as f:
+            f.write("common --remote_cache=grpc://cache\n")
         self.assertEqual(self.label_of("//app:app"), "no-verdict")
 
     def test_target_must_match(self):

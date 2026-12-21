@@ -33,8 +33,9 @@ end, AnTT, the build and caches, the x86/Linux model). The warden shows exactly 
    The warden runs the build itself. Only a `bazel build` of one `rattle_library` or `rattle_binary`
    that exits 0, with nothing skipping validations, gets a label above `no-verdict`.
 
-   Report the label exactly: `proved`, `proved-with-axioms` (list them), `partially-proved` (list the
-   unproved modules), `unproved`, `no-verdict` (a `.dev` run or `--unproved`), or `failed`.
+   Report the label exactly: `proved`, `proved-with-axioms` (list them), `library-checked` (a library;
+   rely on its contracts from a verified program), `partially-proved` (list the unproved modules),
+   `unproved`, `no-verdict` (nothing showed a proof ran), or `failed`.
 5. Hand off with: the verdict label, the warden's counts (red / read / skip), and the RED reasons.
 
 ## If you review the change
@@ -44,7 +45,8 @@ end, AnTT, the build and caches, the x86/Linux model). The warden shows exactly 
    only if you doubt the trusted base.
 3. A READ that changes a clause is a semantic question the warden can't answer: is the new
    `ensures` at least as strong, is the new `requires` no stronger? Decide it, and say how.
-4. Approve only `proved` or `proved-with-axioms` whose axioms you accept. Everything else is unverified.
+4. Approve only `proved`, `proved-with-axioms` whose axioms you accept, or `library-checked` for a
+   library that a verified program uses. Everything else is unverified.
 
 ## Limits
 

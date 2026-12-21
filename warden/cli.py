@@ -64,7 +64,7 @@ def main(argv=None):
     s.add_argument("--json", action="store_true")
 
     v = sub.add_parser("verdict", help="run one bazel build and label it: proved, proved-with-axioms, "
-                                       "partially-proved, unproved, no-verdict or failed")
+                                       "library-checked, partially-proved, unproved, no-verdict or failed")
     v.add_argument("--root", default=".", help="the Bazel module's root (default: .)")
     v.add_argument("--target", help="fail unless this is the label that was built")
     v.add_argument("--bazel-bin", help="where to find NAME.verdict.axioms (default: ROOT/bazel-bin)")
@@ -91,4 +91,4 @@ def main(argv=None):
     code = verdict.run(command, a.root)
     v = verdict.label(code, command, a.root, a.bazel_bin, a.target)
     sys.stdout.write(json.dumps(v, indent=2) + "\n" if a.json else _verdict_text(v))
-    return 0 if v["label"] in ("proved", "proved-with-axioms") else 1
+    return 0 if v["label"] in ("proved", "proved-with-axioms", "library-checked") else 1

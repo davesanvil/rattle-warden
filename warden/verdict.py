@@ -19,7 +19,7 @@ import sys
 
 from . import rattle
 
-LABELS = ("proved", "proved-with-axioms", "partially-proved", "unproved", "no-verdict", "failed")
+LABELS = ("proved", "proved-with-axioms", "library-checked", "partially-proved", "unproved", "no-verdict", "failed")
 PROVING_RULES = ("rattle_library", "rattle_binary")
 
 
@@ -42,14 +42,45 @@ def _rule(root, pkg, name):
     return None
 
 
-def _rc_risks(root):
-    """Flags in the module's own rc files that skip proofs or trust a foreign cache or compiler."""
-    risks = []
-    for name in (".bazelrc", "user.bazelrc"):
-        path = os.path.join(root, name)
-        if os.path.exists(path):
-            with open(path, encoding="utf-8", errors="replace") as f:
-                risks += ["%s: %s" % (name, line) for line in rattle.bazelrc_risks(f.read())]
+def _rc_lines(path, root, seen):
+    """Lines of an rc file and the %workspace% files it imports, comments removed."""
+    if path in seen or not os.path.exists(path):
+        return []
+    seen.add(path)
+    lines = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            line = raw.split(" #", 1)[0].split("\t#", 1)[0].strip()
+            if not line or line.startswith("#"):
+                continue
+            words = line.split()
+            if words[0] in ("import", "try-import") and len(words) > 1:
+                lines += _rc_lines(words[1].replace("%workspace%", root), root, seen)
+            else:
+                lines.append((os.path.basename(path), line))
+    return lines
+
+
+def _rc_risks(root, startup, configs):
+    """A conservative static screen of the rc files Bazel reads by default, as this build would apply them.
+
+    It reads the system, home and workspace rc files (and --bazelrc), follows %workspace% imports, keeps
+    only `build`, `common` and `always` lines and those of a `--config` this build names, and flags any
+    that skip validations or trust another cache or compiler. It does not run Bazel's own resolution.
+    """
+    files = ["/etc/bazel.bazelrc", os.path.expanduser("~/.bazelrc"), os.path.join(root, ".bazelrc")]
+    files += [a.split("=", 1)[1] for a in startup if a.startswith("--bazelrc=")]
+    if "--ignore_all_rc_files" in startup:
+        files = [a.split("=", 1)[1] for a in startup if a.startswith("--bazelrc=")]
+    risks, seen = [], set()
+    for path in files:
+        for name, line in _rc_lines(path, root, seen):
+            command, _, rest = line.partition(" ")
+            base, _, config = command.partition(":")
+            if base not in ("build", "common", "always") or (config and config not in configs):
+                continue
+            if rattle.BAZELRC_RED.search(rest):
+                risks.append("%s: %s" % (name, line))
     return risks
 
 
@@ -68,7 +99,8 @@ def label(exit_code, command, root=".", bazel_bin=None, target=None):
         return out
     if not command or os.path.basename(command[0]) not in ("bazel", "bazelisk") or "build" not in command[1:]:
         return _no(out, "the warden only labels a `bazel build` that it ran itself")
-    args = command[command.index("build") + 1:]
+    startup, args = command[1:command.index("build")], command[command.index("build") + 1:]
+    configs = {a.split("=", 1)[1] for a in args if a.startswith("--config=")}
     targets = [a for a in args if not a.startswith("-")]
     skipping = [a for a in args if rattle.BAZELRC_RED.search(a)]
     if skipping:
@@ -78,7 +110,7 @@ def label(exit_code, command, root=".", bazel_bin=None, target=None):
     if target and target != targets[0]:
         return _no(out, "--target %s is not the target that was built (%s)" % (target, targets[0]))
     out["target"] = targets[0]
-    risks = _rc_risks(root)
+    risks = _rc_risks(root, startup, configs)
     if risks:
         return _no(out, "the module's rc files skip proofs or trust another cache or compiler: " + "; ".join(risks))
     pkg, name = _split(targets[0])
@@ -105,18 +137,27 @@ def label(exit_code, command, root=".", bazel_bin=None, target=None):
         if isinstance(v, (list, tuple)):
             out["unproved"].extend(x for x in v if isinstance(x, str))
     axioms = [x for x in kwargs.get("axioms") or [] if isinstance(x, str)]
-    listed = os.path.join(bazel_bin or os.path.join(root, "bazel-bin"), pkg, name + ".verdict.axioms")
-    if os.path.exists(listed):
-        # Current only because this run built the target and exited 0 (REFERENCE.md).
+    foreign = "cc_deps" in kwargs or "rust_deps" in kwargs
+    # rules.bzl declares NAME.verdict.axioms only for a binary that lists axioms or calls foreign code.
+    # Only then is the file an output of this build, kept current by its exit status; any other copy is stale.
+    if rule["func"] == "rattle_binary" and (axioms or foreign):
+        listed = os.path.join(bazel_bin or os.path.join(root, "bazel-bin"), pkg, name + ".verdict.axioms")
+        if not os.path.exists(listed):
+            return _no(out, "the build declares %s but it isn't there" % os.path.relpath(listed, root))
         with open(listed, encoding="utf-8", errors="replace") as f:
             axioms.extend(l.strip() for l in f if l.strip())
         out["notes"].append("read %s" % os.path.relpath(listed, root))
     out["axioms"] = sorted(set(axioms))
-    if "cc_deps" in kwargs or "rust_deps" in kwargs:
+    if foreign:
         out["notes"].append("calls foreign code: the verdict is conditional on the foreign contracts")
     if out["unproved"]:
         out["label"] = "partially-proved"
         out["notes"].append("unproved modules are left out of the theorem; rely on their contracts only from a verified program")
+    elif rule["func"] == "rattle_library":
+        # THREAT_MODEL.md: some checks run only on a whole program, so a library that builds can still have a false contract.
+        out["label"] = "library-checked"
+        out["notes"].append("a library's proofs checked, but some checks run only on a whole program; "
+                            "rely on its contracts from a verified program")
     elif out["axioms"]:
         out["label"] = "proved-with-axioms"
     else:
