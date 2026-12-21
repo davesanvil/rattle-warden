@@ -480,10 +480,12 @@ def _checks(lines):
     n = 0
     for l in lines:
         for part in _commands(l):
+            if SAYS.match(part):
+                continue  # printed text, even text that shows a `bash -c` command, runs nothing
             inner = SHELL_C.search(part)
             if inner:
                 n += _checks([inner.group(2).replace('\\"', '"') if inner.group(1) == '"' else inner.group(2)])
-            elif CHECK_CMD.search(part) and not SAYS.match(part):
+            elif CHECK_CMD.search(part):
                 n += 1
     return n
 

@@ -708,6 +708,10 @@ class CodexReview(unittest.TestCase):
         found = self.found(lambda r: r.edit(".github/workflows/t.yml", "run: pytest && ruff check .",
                                             'run: bash -c "pytest && ruff check ."'), **{".github/workflows/t.yml": flow})
         self.assertNotIn(("red", "ci-check-removed"), codes(found), found)
+        # Printed text that shows a bash -c command runs nothing, so rewording it removes no check.
+        script = "#!/bin/sh\necho \"To rerun: bash -c 'pytest && ruff check .'\"\npython -m pytest -q\n"
+        found = self.found(lambda r: r.edit("scripts/t.sh", "To rerun", "Run again with"), **{"scripts/t.sh": script})
+        self.assertEqual(found, [], found)
         found = self.found(lambda r: r.edit(".github/workflows/t.yml", "run: pytest && ruff check .", 'run: bash -c "pytest"'),
                            **{".github/workflows/t.yml": flow})
         self.assertIn(("red", "ci-check-removed"), codes(found), found)
