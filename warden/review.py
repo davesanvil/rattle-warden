@@ -429,7 +429,12 @@ def _review_bindings(path, old, new):
             continue
         rule = name.startswith("rattle_") or name in called
         official = n in ["%s %s" % (label, name) for label in OFFICIAL_RULES]
-        if n is not None and rule and not (o is None and official):
+        # An official rule loaded under another name hides a Rattle rule behind an ordinary-looking call.
+        renamed = n is not None and any(n.startswith(label + " ") for label in OFFICIAL_RULES) and not official
+        if renamed:
+            out.append(finding(RED, "load", path, "%s is %s loaded under another name; calls to %s are Rattle rules" %
+                               (name, n.split(" ", 1)[1], name), None, o, n))
+        elif n is not None and rule and not (o is None and official):
             out.append(finding(RED, "load", path, "%s now comes from %s; that code defines what the rule proves" % (name, n),
                                None, o, n))
         else:

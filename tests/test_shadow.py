@@ -94,6 +94,10 @@ class Shadow(unittest.TestCase):
     def test_text_from_the_change_loses_control_and_separator_characters(self):
         self.assertEqual(shadow.clean("tests/a\nRED\u2028fake\x1b[31m\u202e.py"), "tests/a?RED?fake?[31m?.py")
 
+    def test_text_from_the_change_cannot_mention_anyone(self):
+        # Security re-check N2: a filename such as `<!channel>` or `@here` reached the posted digest as is.
+        self.assertEqual(shadow.clean("tests/<!channel> @here &amp;.py"), "tests/?!channel? ?here ?amp;.py")
+
     def test_a_held_lock_is_reported_as_busy(self):
         os.makedirs(os.path.join(self.tmp.name, "state"))
         with open(os.path.join(self.tmp.name, "state", "lock"), "w") as held:

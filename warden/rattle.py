@@ -455,7 +455,9 @@ def _parse_build(text, path):
         if not isinstance(node, ast.Call) or not node.keywords:
             continue
         func = ast.unparse(node.func)
-        if func in ("load", "glob", "select", "package", "exports_files", "filegroup", "alias"):
+        # Bazel's own helpers carry no proof switches, unless a load() or an assignment rebinds the name:
+        # `load("@rattle//bazel:rules.bzl", alias = "rattle_library")` makes `alias(...)` a Rattle rule.
+        if func in ("load", "glob", "select", "package", "exports_files", "filegroup", "alias") and func not in out["bindings"]:
             continue
         kw = {}
         for k in node.keywords:

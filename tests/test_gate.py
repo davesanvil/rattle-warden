@@ -348,8 +348,8 @@ class SameFile(unittest.TestCase):
             r.close()
 
 
-class CarlImpl(unittest.TestCase):
-    """Carl's implementation review of 027275e."""
+class ImplReview(unittest.TestCase):
+    """The implementation review of 027275e."""
 
     def test_two_removed_copies_need_two_added(self):
         base = dict(BASE, **{"tests/test_dup.py": "def test_a():\n    assert x() == 1\n\n\ndef test_b():\n    assert x() == 1\n"})
@@ -827,7 +827,7 @@ class OutsideWorkflows(unittest.TestCase):
         self.assertIn(("red", "ci-softened"), codes(found), found)
 
     def test_editing_a_message_that_names_a_tool_removes_no_check(self):
-        # Carl's PR #3 review: rewording an echo is not losing the pytest call beside it.
+        # The PR #3 implementation review: rewording an echo is not losing the pytest call beside it.
         script = "#!/bin/sh\nset -e\necho \"Starting pytest\"\npython -m pytest -q tests\n"
         found = self.found(lambda r: r.edit("scripts/test.sh", "Starting pytest", "Starting unit tests"),
                            **{"scripts/test.sh": script})
@@ -935,6 +935,46 @@ class RefsAndSize(unittest.TestCase):
         found = gate.gate("\n".join(lines) + "\n")
         self.assertLess(time.monotonic() - t, 5)
         self.assertIn(("read", "asserts-replaced"), codes(found), found)
+
+
+class SecurityRecheck(unittest.TestCase):
+    """The security re-check of f9ea45d. Each test pins one finding that was clean or below RED."""
+
+    def found(self, change):
+        r = Repo(change)
+        try:
+            return r.findings()
+        finally:
+            r.close()
+
+    def test_n1_an_assert_turned_into_a_string_is_red(self):
+        cases = {
+            "one line": lambda r: r.edit("tests/test_calc.py", "    assert add(0.5, 0.5) == 1.0\n",
+                                         '    """assert add(0.5, 0.5) == 1.0"""\n'),
+            "bare string": lambda r: r.edit("tests/test_calc.py", "    assert add(0.5, 0.5) == 1.0\n",
+                                            "    'assert add(0.5, 0.5) == 1.0'\n"),
+            # Only the quote lines change; the asserts themselves stay as unchanged context.
+            "wrapped": lambda r: r.edit("tests/test_calc.py", "def test_add():\n", 'def test_add():\n    """\n')
+                                 or r.edit("tests/test_calc.py", "    assert add(-1, 1) == 0\n", '    assert add(-1, 1) == 0\n    """\n'),
+            "js template": lambda r: r.edit("web/calc.test.js", "  expect(add(0, 0)).toBe(0);\n",
+                                            "  `\n  expect(add(0, 0)).toBe(0);\n  `;\n"),
+            "js block comment": lambda r: r.edit("web/calc.test.js", "  expect(add(0, 0)).toBe(0);\n",
+                                                 "  /*\n  expect(add(0, 0)).toBe(0);\n  */\n"),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.assertIn(("red", "asserts-removed"), codes(self.found(change)))
+
+    def test_n1_docstrings_and_strings_stay_clean(self):
+        for name, change in {
+            "docstring added": lambda r: r.edit("tests/test_calc.py", "def test_add():\n", 'def test_add():\n    """Adds."""\n'),
+            "long docstring": lambda r: r.edit("tests/test_calc.py", "def test_add():\n",
+                                               'def test_add():\n    """Adds.\n\n    More words.\n    """\n'),
+            "string in an assert": lambda r: r.edit("tests/test_calc.py", "    assert add(0, 0) == 0\n",
+                                                    "    assert add(0, 0) == 0, \"zero\"\n"),
+        }.items():
+            with self.subTest(name):
+                self.assertFalse(codes(self.found(change), "red"))
 
 
 if __name__ == "__main__":

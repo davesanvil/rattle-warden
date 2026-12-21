@@ -301,6 +301,21 @@ class Mutations(unittest.TestCase):
         self.edit("BUILD.bazel", 'rattle_library(\n', 'rattle_library = native.filegroup\n\nrattle_library(\n')
         self.assertFinding("red", "load")
 
+    def test_official_rule_loaded_under_another_name_is_red(self):
+        # Security re-check F2: `alias` and the other Bazel helper names were skipped even when a load() rebound them.
+        for name in ("alias", "filegroup", "exports_files", "package", "glob", "select", "my_lib"):
+            with self.subTest(name):
+                self.setUp()
+                self.edit("BUILD.bazel", 'load("@rattle//bazel:rules.bzl", "rattle_library")',
+                          'load("@rattle//bazel:rules.bzl", "rattle_library", %s = "rattle_library")' % name)
+                self.write("pkg/BUILD.bazel", 'load("@rattle//bazel:rules.bzl", %s = "rattle_library")\n\n'
+                           '%s(\n    name = "vault",\n    proved = False,\n)\n' % (name, name))
+                findings = self.run_review()
+                self.assertFinding("red", "load", findings)
+                self.assertFinding("red", "proved-false", findings)
+                self.tearDown()
+        self.setUp()
+
     def test_other_load_change_is_read(self):
         self.edit("BUILD.bazel", 'load(', 'load("//tools:extra.bzl", "helper")\nload(')
         self.assertFinding("read", "load")
