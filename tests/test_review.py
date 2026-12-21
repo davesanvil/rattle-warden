@@ -272,6 +272,13 @@ class Mutations(unittest.TestCase):
         self.assertNotIn("skip", {lvl for lvl, _ in levels})
         self.assertIn(("red", "uncovered-code"), levels)
 
+    def test_targets_that_differ_leave_coverage_unknown(self):
+        for side in (self.base, self.head):
+            with open(os.path.join(side, "BUILD.bazel"), "w") as f:
+                f.write('rattle_library(name = "ledger", proved = False)\nrattle_library(name = "ledger.proved", tags = ["manual"])\n')
+        self.edit("src/limits.rt", "if x > hi { hi } else { x }", "x.min(hi)")
+        self.assertEqual([(f["level"], f["code"]) for f in self.run_review()], [("read", "unknown-coverage")])
+
     def test_unreadable_build_is_red(self):
         self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",,')
         self.assertFinding("red", "unread")

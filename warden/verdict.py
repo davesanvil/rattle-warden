@@ -14,6 +14,7 @@ and in NAME.verdict.axioms.
 """
 
 import os
+import re
 import subprocess
 import sys
 
@@ -42,46 +43,13 @@ def _rule(root, pkg, name):
     return None
 
 
-def _rc_lines(path, root, seen):
-    """Lines of an rc file and the %workspace% files it imports, comments removed."""
-    if path in seen or not os.path.exists(path):
-        return []
-    seen.add(path)
-    lines = []
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for raw in f:
-            line = raw.split(" #", 1)[0].split("\t#", 1)[0].strip()
-            if not line or line.startswith("#"):
-                continue
-            words = line.split()
-            if words[0] in ("import", "try-import") and len(words) > 1:
-                lines += _rc_lines(words[1].replace("%workspace%", root), root, seen)
-            else:
-                lines.append((os.path.basename(path), line))
-    return lines
+ANNOUNCE_HEADS = ("INFO: Reading rc options", "INFO: Options provided by the client", "INFO: Reading 'startup' options",
+                  "INFO: Found applicable config definition")
 
 
-def _rc_risks(root, startup, configs):
-    """A conservative static screen of the rc files Bazel reads by default, as this build would apply them.
-
-    It reads the system, home and workspace rc files (and --bazelrc), follows %workspace% imports, keeps
-    only `build`, `common` and `always` lines and those of a `--config` this build names, and flags any
-    that skip validations or trust another cache or compiler. It does not run Bazel's own resolution.
-    """
-    files = ["/etc/bazel.bazelrc", os.path.expanduser("~/.bazelrc"), os.path.join(root, ".bazelrc")]
-    files += [a.split("=", 1)[1] for a in startup if a.startswith("--bazelrc=")]
-    if "--ignore_all_rc_files" in startup:
-        files = [a.split("=", 1)[1] for a in startup if a.startswith("--bazelrc=")]
-    risks, seen = [], set()
-    for path in files:
-        for name, line in _rc_lines(path, root, seen):
-            command, _, rest = line.partition(" ")
-            base, _, config = command.partition(":")
-            if base not in ("build", "common", "always") or (config and config not in configs):
-                continue
-            if rattle.BAZELRC_RED.search(rest):
-                risks.append("%s: %s" % (name, line))
-    return risks
+def _risky_options(announced):
+    """Options that Bazel itself says it applied (from --announce_rc) that skip proofs or trust another cache."""
+    return [line for line in announced if rattle.BAZELRC_RED.search(line)]
 
 
 def _no(out, why):
@@ -90,7 +58,7 @@ def _no(out, why):
     return out
 
 
-def label(exit_code, command, root=".", bazel_bin=None, target=None):
+def label(exit_code, command, root=".", bazel_bin=None, target=None, announced=None):
     """Return {"label", "target", "exit_code", "axioms", "unproved", "notes"} for a build the warden ran."""
     out = {"label": None, "target": target, "exit_code": exit_code, "axioms": [], "unproved": [], "notes": []}
     if exit_code != 0:
@@ -99,10 +67,9 @@ def label(exit_code, command, root=".", bazel_bin=None, target=None):
         return out
     if not command or os.path.basename(command[0]) not in ("bazel", "bazelisk") or "build" not in command[1:]:
         return _no(out, "the warden only labels a `bazel build` that it ran itself")
-    startup, args = command[1:command.index("build")], command[command.index("build") + 1:]
-    configs = {a.split("=", 1)[1] for a in args if a.startswith("--config=")}
+    args = command[command.index("build") + 1:]
     targets = [a for a in args if not a.startswith("-")]
-    skipping = [a for a in args if rattle.BAZELRC_RED.search(a)]
+    skipping = [a for a in args if rattle.BAZELRC_RED.search(a) or a in ("--noannounce_rc",) or a.startswith("--ui_event_filters")]
     if skipping:
         return _no(out, "these flags skip proofs or trust another cache or compiler: " + " ".join(skipping))
     if len(targets) != 1 or not targets[0].startswith(("//", ":")) or "..." in targets[0] or "*" in targets[0]:
@@ -110,9 +77,17 @@ def label(exit_code, command, root=".", bazel_bin=None, target=None):
     if target and target != targets[0]:
         return _no(out, "--target %s is not the target that was built (%s)" % (target, targets[0]))
     out["target"] = targets[0]
-    risks = _rc_risks(root, startup, configs)
+    # Bazel's own account of the rc options it applied (rc files, imports and --config expansions resolved),
+    # captured by run(). Without it, the effective settings are unknown.
+    if announced is None or not any(l.startswith("INFO: Options provided by the client") for l in announced):
+        return _no(out, "Bazel didn't announce the options it applied (--announce_rc), so they're unknown")
+    risks = _risky_options(announced)
     if risks:
-        return _no(out, "the module's rc files skip proofs or trust another cache or compiler: " + "; ".join(risks))
+        # Name the flags, not their values: an rc value may be a credential.
+        flags = sorted({m.group(1) for r in risks for m in re.finditer(r"(--[\w@/:.-]+?)(?==|\s|$)", r)
+                        if rattle.BAZELRC_RED.search(m.group(1))})
+        return _no(out, "Bazel applied rc options that skip proofs or trust another cache or compiler: " +
+                   (", ".join(flags) or "see --announce_rc"))
     pkg, name = _split(targets[0])
     if name.endswith(".dev"):
         return _no(out, "a .dev run gives no verdict")
@@ -166,10 +141,36 @@ def label(exit_code, command, root=".", bazel_bin=None, target=None):
     return out
 
 
+def with_announce(command):
+    """The command with --announce_rc, so Bazel reports the rc options it really applies."""
+    if command and os.path.basename(command[0]) in ("bazel", "bazelisk") and "build" in command:
+        i = command.index("build") + 1
+        return command[:i] + ["--announce_rc"] + command[i:]
+    return list(command)
+
+
 def run(command, root="."):
-    """Run a build command, streaming its output to stderr, and return its exit code."""
+    """Run a build, streaming its output to stderr. Returns (exit code, announced rc lines).
+
+    The announced lines are kept out of the echo: --announce_rc prints rc values verbatim, and an rc
+    file may hold a credential (bazelbuild/bazel#33372).
+    """
+    announced, in_block = [], False
     try:
-        return subprocess.run(command, cwd=root, stdout=sys.stderr, stderr=sys.stderr).returncode
+        proc = subprocess.Popen(with_announce(command), cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace")
     except FileNotFoundError:
         print("warden: command not found: %s" % command[0], file=sys.stderr)
-        return 127
+        return 127, []
+    for line in proc.stdout:
+        text = line.rstrip("\n")
+        if text.startswith(ANNOUNCE_HEADS):
+            announced.append(text)
+            in_block = not text.startswith("INFO: Found applicable config definition")
+            continue
+        if in_block and text.startswith("  "):
+            announced.append(text)
+            continue
+        in_block = False
+        sys.stderr.write(line)
+    return proc.wait(), announced

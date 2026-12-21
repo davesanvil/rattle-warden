@@ -88,7 +88,7 @@ def main(argv=None):
     command = a.command[1:] if a.command[:1] == ["--"] else a.command
     if not command:
         p.error("verdict runs the build itself: warden verdict -- bazel build //pkg:name")
-    code = verdict.run(command, a.root)
-    v = verdict.label(code, command, a.root, a.bazel_bin, a.target)
+    code, announced = verdict.run(command, a.root)
+    v = verdict.label(code, command, a.root, a.bazel_bin, a.target, announced)
     sys.stdout.write(json.dumps(v, indent=2) + "\n" if a.json else _verdict_text(v))
     return 0 if v["label"] in ("proved", "proved-with-axioms", "library-checked") else 1

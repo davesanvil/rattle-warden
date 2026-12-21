@@ -12,6 +12,9 @@ import unittest
 from warden.cli import main
 from warden.verdict import label
 
+# What `bazel build --announce_rc` prints when no rc file applies anything.
+CLEAN = ["INFO: Options provided by the client:", "  Inherited 'common' options: --isatty=0 --terminal_columns=80"]
+
 
 class Verdict(unittest.TestCase):
     def setUp(self):
@@ -33,8 +36,8 @@ class Verdict(unittest.TestCase):
         with open(os.path.join(self.root, pkg, "BUILD.bazel"), "w") as f:
             f.write(text)
 
-    def label_of(self, target, code=0, extra=()):
-        return label(code, ["bazel", "build"] + list(extra) + [target], root=self.root)["label"]
+    def label_of(self, target, code=0, extra=(), announced=CLEAN):
+        return label(code, ["bazel", "build"] + list(extra) + [target], root=self.root, announced=announced)["label"]
 
     def test_failed_build_is_failed(self):
         self.assertEqual(self.label_of("//app:app", code=1), "failed")
@@ -50,11 +53,11 @@ class Verdict(unittest.TestCase):
         os.makedirs(out)
         with open(os.path.join(out, "classic.verdict.axioms"), "w") as f:
             f.write("Prim.Axiom.lem\napp::ffi::*\n")
-        v = label(0, ["bazel", "build", "//app:classic"], root=self.root)
+        v = label(0, ["bazel", "build", "//app:classic"], root=self.root, announced=CLEAN)
         self.assertEqual((v["label"], v["axioms"]), ("proved-with-axioms", ["Prim.Axiom.lem", "app::ffi::*"]))
 
     def test_partially_proved(self):
-        v = label(0, ["bazel", "build", "//app:partial"], root=self.root)
+        v = label(0, ["bazel", "build", "//app:partial"], root=self.root, announced=CLEAN)
         self.assertEqual((v["label"], v["unproved"]), ("partially-proved", ["mem-unproved"]))
 
     def test_nothing_showed_a_proof_ran(self):
@@ -68,12 +71,7 @@ class Verdict(unittest.TestCase):
         for command in (["python3", "-c", "pass"], ["rattle", "build", "--unproved", "x"], ["bazel", "run", "//app:app"],
                         ["bazel", "build", "//app:app", "//app:classic"]):
             with self.subTest(command=command):
-                self.assertEqual(label(0, command, root=self.root)["label"], "no-verdict")
-
-    def test_rc_file_that_skips_proofs(self):
-        with open(os.path.join(self.root, ".bazelrc"), "w") as f:
-            f.write("build --norun_validations\n")
-        self.assertEqual(self.label_of("//app:app"), "no-verdict")
+                self.assertEqual(label(0, command, root=self.root, announced=CLEAN)["label"], "no-verdict")
 
     def test_library_is_not_a_program_verdict(self):
         self.assertEqual(self.label_of("//app:lib"), "library-checked")
@@ -90,45 +88,54 @@ class Verdict(unittest.TestCase):
     def test_declared_sidecar_must_exist(self):
         self.assertEqual(self.label_of("//app:classic"), "no-verdict")
 
-    def test_rc_comments_and_unused_configs_are_ignored(self):
-        with open(os.path.join(self.root, ".bazelrc"), "w") as f:
-            f.write("# build --disk_cache=/x\nbuild --keep_going # not --disk_cache\nbuild:shared --disk_cache=/x\n")
-        self.assertEqual(self.label_of("//app:app"), "proved")
-        self.assertEqual(self.label_of("//app:app", extra=("--config=shared",)), "no-verdict")
+    def test_announced_rc_options_decide(self):
+        risky = CLEAN + ["INFO: Reading rc options for 'build' from /w/user.bazelrc:",
+                         "  Inherited 'common' options: --remote_cache=grpc://cache"]
+        self.assertEqual(self.label_of("//app:app", announced=risky), "no-verdict")
+        config = CLEAN + ["INFO: Found applicable config definition build:shared in file /w/.bazelrc: --norun_validations"]
+        self.assertEqual(self.label_of("//app:app", announced=config), "no-verdict")
+        harmless = CLEAN + ["INFO: Reading rc options for 'build' from /w/.bazelrc:", "  'build' options: --keep_going"]
+        self.assertEqual(self.label_of("//app:app", announced=harmless), "proved")
 
-    def test_rc_imports_are_followed(self):
-        with open(os.path.join(self.root, ".bazelrc"), "w") as f:
-            f.write("try-import %workspace%/user.bazelrc\n")
-        with open(os.path.join(self.root, "user.bazelrc"), "w") as f:
-            f.write("common --remote_cache=grpc://cache\n")
-        self.assertEqual(self.label_of("//app:app"), "no-verdict")
+    def test_unannounced_options_are_unknown(self):
+        self.assertEqual(self.label_of("//app:app", announced=None), "no-verdict")
+        self.assertEqual(self.label_of("//app:app", announced=[]), "no-verdict")
+        self.assertEqual(self.label_of("//app:app", extra=("--ui_event_filters=-info",)), "no-verdict")
 
     def test_target_must_match(self):
-        v = label(0, ["bazel", "build", "//app:app"], root=self.root, target="//app:classic")
+        v = label(0, ["bazel", "build", "//app:app"], root=self.root, target="//app:classic", announced=CLEAN)
         self.assertEqual(v["label"], "no-verdict")
 
     def test_cli_runs_a_bazel_build(self):
-        # A stand-in `bazel` on PATH, so the test runs the real command path without Bazel.
+        # A stand-in `bazel` on PATH that announces its rc options, one holding a secret, as Bazel would.
         bin_dir = os.path.join(self.root, "bin")
         os.makedirs(bin_dir)
         fake = os.path.join(bin_dir, "bazel")
         with open(fake, "w") as f:
-            f.write("#!/bin/sh\nexit ${FAKE_BAZEL_EXIT:-0}\n")
+            f.write("#!/bin/sh\n"
+                    "[ \"$2\" = --announce_rc ] || { echo no announce; exit 9; }\n"
+                    "echo \"INFO: Options provided by the client:\"\n"
+                    "echo \"  Inherited 'common' options: --isatty=0\"\n"
+                    "echo \"INFO: Reading rc options for 'build' from /w/.bazelrc:\"\n"
+                    "echo \"  'build' options: --remote_header=x-api-key=SECRET\"\n"
+                    "echo building\n"
+                    "exit ${FAKE_BAZEL_EXIT:-0}\n")
         os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = main(["verdict", "--root", self.root, "--", fake, "build", "//app:app"])
-        self.assertEqual(code, 0)
-        self.assertIn("verdict: proved", buf.getvalue())
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("verdict: proved", out.getvalue())
+        self.assertIn("building", err.getvalue())
+        self.assertNotIn("SECRET", err.getvalue() + out.getvalue())
         os.environ["FAKE_BAZEL_EXIT"] = "1"
         try:
-            with contextlib.redirect_stdout(io.StringIO()):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(main(["verdict", "--root", self.root, "--", fake, "build", "//app:app"]), 1)
         finally:
             del os.environ["FAKE_BAZEL_EXIT"]
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main(["verdict", "--root", self.root, "--", sys.executable, "-c", "pass"]), 1)
-
 
 if __name__ == "__main__":
     unittest.main()

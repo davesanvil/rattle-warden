@@ -72,11 +72,10 @@ warden surface path/to/crate
 
 Label a build with what it actually proves. The warden runs the build itself and gives a label above
 `no-verdict` only for a `bazel build` of exactly one `rattle_library` or `rattle_binary` that exited 0,
-with literal proof settings, and with no flag that skips validation actions (where proofs run) or trusts
-another cache or compiler. Its rc check is a conservative static screen of the system, home and
-workspace `.bazelrc` files (imports and the `--config`s this build names included), not Bazel's own
-resolution. It reads `proved`, `unproved`, `axioms`, and `NAME.verdict.axioms` only where this build
-declares it. A library gets `library-checked`, since upstream says some checks run only on a whole program:
+with literal proof settings, and with no option that skips validation actions (where proofs run) or
+trusts another cache or compiler. It adds `--announce_rc` and checks the rc options Bazel itself says it
+applied, `--config` expansions included; those lines are not echoed, since rc values can hold credentials.
+It reads `proved`, `unproved`, `axioms`, and `NAME.verdict.axioms` only where this build declares it. A library gets `library-checked`, since upstream says some checks run only on a whole program:
 
 ```sh
 warden verdict --root path/to/module -- bazel build //pkg:name
@@ -136,7 +135,7 @@ As their documentation describes them:
 | | Verus cheat checkers | Lean `#print axioms` | **rattle-warden** |
 |---|---|---|---|
 | Finds escape hatches | `assume`, `admit`, `external_body` | axioms | `proved = False`, `unproved`, `axioms`, foreign contracts, caches, compiler swap |
-| Spec changes | rejects any | no | removed clauses, new preconditions and `⊤`/`⊥` are RED; other changes are READ for a person |
+| Spec changes | rejects any | no | per clause kind, as in [What it checks](#what-it-checks); the rest are READ for a person |
 | Tells you what *not* to read | no | no | yes, where a rule is known to prove it on build |
 | Labels the build | no | partly | seven labels, from a build it runs and the rule |
 

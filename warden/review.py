@@ -94,10 +94,10 @@ class Side:
     def coverage(self, crate):
         """(covered, unproved modules) for a crate. covered is True only when a rule is known to prove it on build.
 
-        True: a rattle_library or rattle_binary in the package proves its sources when it builds (every
-        rule there takes the package's src/). False: every such rule says proved = False. None: no such
-        rule, a computed setting, or proofs deferred with proves_on_build = False (proofs.bzl then
-        leaves the theorem to a theorem_test or a verdict), so nothing gets SKIP for coverage.
+        True: every rattle_library and rattle_binary in the package proves its sources when it builds
+        (every rule there takes the package's src/). False: every one says proved = False. None: no such
+        rule, a computed setting, proofs deferred with proves_on_build = False (proofs.bzl then leaves
+        the theorem to a theorem_test or a verdict), or targets that differ, so nothing gets SKIP.
         """
         rules = [r for r in self.build(crate).values() if r["func"] in CRATE_RULES and isinstance(r["kwargs"].get("name"), str)]
         if not rules:
@@ -111,12 +111,12 @@ class Side:
                 v = kw.get(key)
                 if isinstance(v, (list, tuple)):
                     unproved.update(x for x in v if isinstance(x, str))
-        proving = [r for r in rules if r["kwargs"].get("proved", True) is not False]
-        if not proving:
+        on_build = [r for r in rules if r["kwargs"].get("proved", True) is not False
+                    and r["kwargs"].get("proves_on_build", True) is not False]
+        if not on_build and all(r["kwargs"].get("proved", True) is False for r in rules):
             return False, unproved
-        if all(r["kwargs"].get("proves_on_build", True) is False for r in proving):
-            return None, unproved
-        return True, unproved
+        # Targets that differ (one proved, a sibling unproved or deferred) leave a file's coverage unknown.
+        return (True if len(on_build) == len(rules) else None), unproved
 
 
 CRATE_RULES = ("rattle_library", "rattle_binary")

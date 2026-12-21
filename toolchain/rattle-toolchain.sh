@@ -34,13 +34,28 @@ preflight() {
   # reports about 31 GiB after the kernel's share, so the floor is 30.
   mem_gib=$(( $(docker info -f '{{.MemTotal}}') / 1073741824 ))
   (( mem_gib >= 30 )) || { echo "FAIL: Docker sees ${mem_gib} GiB; bootstrapping needs a 32 GiB machine"; ok=0; }
-  # A --memory limit in DOCKER_RUN_ARGS caps the container below what the daemon has.
-  local limit
-  limit=$(printf '%s\n' "${run_args[@]}" | sed -n 's/^--memory=\([0-9]*\)[gG]$/\1/p; s/^-m=\{0,1\}\([0-9]*\)[gG]$/\1/p' | tail -1)
-  if [[ -n $limit ]] && (( limit < 30 )); then echo "FAIL: DOCKER_RUN_ARGS limits the container to ${limit} GiB"; ok=0; fi
-  if grep -Eq '^(--memory|-m)(=|$)' <<< "$(printf '%s\n' "${run_args[@]}")" && [[ -z $limit ]]; then
-    echo "FAIL: give the --memory limit in DOCKER_RUN_ARGS as --memory=NNg so it can be checked"; ok=0
-  fi
+  # A memory limit in DOCKER_RUN_ARGS caps the container below what the daemon has. Docker takes
+  # --memory=V, --memory V, -m V and -mV, with V a number and an optional b, k, m or g.
+  local i arg value bytes
+  for (( i = 0; i < ${#run_args[@]}; i++ )); do
+    arg=${run_args[i]} value=
+    case $arg in
+      --memory=*) value=${arg#--memory=} ;;
+      --memory | -m) value=${run_args[i + 1]:-} ;;
+      -m*) value=${arg#-m}; value=${value#=} ;;
+      *) continue ;;
+    esac
+    if [[ ! ${value,,} =~ ^([0-9]+)([bkmg]?)$ ]]; then
+      echo "FAIL: can't read the memory limit '${value}' in DOCKER_RUN_ARGS"; ok=0; continue
+    fi
+    case ${BASH_REMATCH[2]} in
+      k) bytes=$(( BASH_REMATCH[1] * 1024 )) ;;
+      m) bytes=$(( BASH_REMATCH[1] * 1048576 )) ;;
+      g) bytes=$(( BASH_REMATCH[1] * 1073741824 )) ;;
+      *) bytes=${BASH_REMATCH[1]} ;;
+    esac
+    (( bytes >= 30 * 1073741824 )) || { echo "FAIL: DOCKER_RUN_ARGS limits the container to ${value}"; ok=0; }
+  done
   # On a local daemon, the memory free right now is the headroom the build actually gets.
   if [[ -z ${DOCKER_HOST:-} ]]; then
     local avail_gib
