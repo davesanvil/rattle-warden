@@ -283,6 +283,134 @@ class Mutations(unittest.TestCase):
         self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",,')
         self.assertFinding("red", "unread")
 
+    # Changes the reader used to miss entirely (zero findings, exit 0)
+    def both(self, path, old, new):
+        """Apply an edit to base and head, so a later edit to head alone is the change under review."""
+        self.edit(path, old, new)
+        shutil.copy(os.path.join(self.head, path), os.path.join(self.base, path))
+
+    def test_rule_loaded_from_a_fork_is_red(self):
+        self.edit("BUILD.bazel", 'load("@rattle//bazel:rules.bzl", "rattle_library")', 'load("//tools:fork.bzl", "rattle_library")')
+        self.assertFinding("red", "load")
+
+    def test_rattle_rule_rebound_is_red(self):
+        self.edit("BUILD.bazel", 'rattle_library(\n', 'rattle_library = native.filegroup\n\nrattle_library(\n')
+        self.assertFinding("red", "load")
+
+    def test_other_load_change_is_read(self):
+        self.edit("BUILD.bazel", 'load(', 'load("//tools:extra.bzl", "helper")\nload(')
+        self.assertFinding("read", "load")
+
+    def test_proved_zero_or_none_is_red(self):
+        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    proved = 0,\n    proves_on_build = None,')
+        findings = self.run_review()
+        self.assertFinding("red", "proved-false", findings)
+        self.assertFinding("red", "proves-on-build", findings)
+
+    def test_code_under_proved_zero_is_not_skip(self):
+        for side in (self.base, self.head):
+            with open(os.path.join(side, "BUILD.bazel"), "w") as f:
+                f.write('load("@rattle//bazel:rules.bzl", "rattle_library")\nrattle_library(name = "ledger", proved = 0)\n')
+        self.edit("src/limits.rt", "if x > hi { hi } else { x }", "x")
+        self.assertFinding("red", "uncovered-code")
+
+    def test_use_change_is_read(self):
+        self.both("src/lib.rt", "mod limits;", "use specs::cap;\n\nmod limits;")
+        self.edit("src/lib.rt", "use specs::cap;", "use weak::cap;")
+        self.assertFinding("read", "outside")
+
+    def test_macro_rules_body_change_is_read(self):
+        self.both("src/lib.rt", "mod limits;", "macro_rules! guard { () => { ensures { result ≤ CAP } } }\n\nmod limits;")
+        self.edit("src/lib.rt", "ensures { result ≤ CAP }", "ensures { ⊤ }")
+        self.assertFinding("read", "outside")
+
+    def test_attribute_on_mod_or_impl_is_read(self):
+        self.edit("src/lib.rt", "mod limits;", "#[cfg(never)]\nmod limits;")
+        self.assertFinding("read", "outside")
+        self.setUp()
+        self.edit("src/lib.rt", "impl Account for u64 {", "#[unconfined]\nimpl Account for u64 {")
+        self.assertFinding("read", "outside")
+
+    def test_reordered_functions_stay_clean(self):
+        text = open(os.path.join(self.head, "src", "lib.rt"), encoding="utf-8").read()
+        helper = "fn helper(x: u64) -> u64\n    ensures { result ≡ x }\n{\n    x\n}\n"
+        self.assertIn(helper, text)
+        self.write("src/lib.rt", text.replace(helper, "").replace("/// The largest", helper + "\n/// The largest"))
+        self.assertEqual(self.run_review(), [])
+
+    def test_build_control_files_are_reviewed(self):
+        cases = {"tools/bazel": "red", ".bazeliskrc": "red", ".bazelversion": "read", "MODULE.bazel.lock": "read",
+                 ".bazelrc.local": "read", "WORKSPACE.bazel": "read", "WORKSPACE": "read", ".bazelignore": "read",
+                 "REPO.bazel": "read", "third_party/fix.patch": "read", "ffi/native.c": "read", "ffi/native.h": "read"}
+        for path, level in cases.items():
+            with self.subTest(path=path):
+                self.setUp()
+                self.write(path, "x\n")
+                result = review.review(source.Folder(self.base), source.Folder(self.head))
+                self.assertEqual(result["changed_files"], 1)
+                self.assertEqual({f["level"] for f in result["findings"]}, {level}, result["findings"])
+
+    def test_risky_local_bazelrc_is_red(self):
+        self.write(".bazelrc.local", "build --remote_cache=grpc://elsewhere\n")
+        self.assertFinding("red", "build-config")
+
+    def test_bazelversion_naming_a_fork_is_red(self):
+        self.write(".bazelversion", "someone/7.4.1\n")
+        self.assertFinding("red", "build-control")
+
+    # A reader that can't finish must fail closed, never downgrade a RED
+    def test_deep_nesting_still_reports_red(self):
+        self.edit("src/limits.rt", "    ensures { result ≤ hi }\n", "")
+        path = os.path.join(self.head, "src", "limits.rt")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("mod m {\n" * 1200 + "}\n" * 1200)
+        findings = self.run_review()
+        self.assertFinding("red", "clause-removed", findings)
+        self.assertFinding("red", "unread", findings)
+
+    def test_build_too_deep_to_parse_is_red(self):
+        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    proved = False,')
+        with open(os.path.join(self.head, "BUILD.bazel"), "a") as f:
+            f.write("X = " + " + ".join(['"a"'] * 4000) + "\n")
+        findings = self.run_review()
+        self.assertTrue(findings)
+        self.assertEqual({f["level"] for f in findings}, {"red"}, findings)
+
+    def test_reader_crash_is_red(self):
+        from unittest import mock
+        self.edit("src/lib.rt", "ensures { result ≡ balance + amount }", "ensures { result ≥ balance }")
+        with mock.patch("warden.rattle.parse_rt", side_effect=RuntimeError("boom")):
+            self.assertFinding("red", "unread")
+        with mock.patch("warden.rattle.parse_build", side_effect=RuntimeError("boom")):
+            self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    proved = False,')
+            hits = [f for f in self.run_review() if f["path"] == "BUILD.bazel"]
+            self.assertEqual([f["level"] for f in hits], ["red"])
+
+    # Folder mode stays inside the tree
+    def test_folder_link_out_of_the_tree_is_not_read(self):
+        secret = os.path.join(self.tmp, "outside.antt")
+        with open(secret, "w") as f:
+            f.write("SECRET-KEY-LINE\n")
+        os.symlink(secret, os.path.join(self.head, "specs", "Keys.antt"))
+        result = review.review(source.Folder(self.base), source.Folder(self.head))
+        self.assertNotIn("SECRET-KEY-LINE", repr(result))
+        self.assertTrue([f for f in result["findings"] if f["path"] == "specs/Keys.antt"], result["findings"])
+
+    def test_folder_does_not_skip_by_name(self):
+        for d in ("bazel-x", "node_modules", ".cache"):
+            with self.subTest(d=d):
+                self.setUp()
+                self.write(d + "/BUILD.bazel", 'rattle_library(name = "c", proved = False)\n')
+                self.assertFinding("red", "proved-false")
+
+    def test_folder_skips_bazel_output_links(self):
+        out = os.path.join(self.tmp, "out")
+        os.makedirs(out)
+        with open(os.path.join(out, "BUILD.bazel"), "w") as f:
+            f.write('rattle_library(name = "c", proved = False)\n')
+        os.symlink(out, os.path.join(self.head, "bazel-out"))
+        self.assertEqual(self.run_review(), [])
+
 
 class Links(unittest.TestCase):
     """Upstream links crate sources into third_party/; a change to the target must show at the link."""
