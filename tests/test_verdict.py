@@ -19,7 +19,9 @@ CLEAN = ["INFO: Options provided by the client:", "  Inherited 'common' options:
 class Verdict(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
-        self.rule("app", 'rattle_binary(name = "app", deps = [])\n'
+        # The rules come from upstream's rules.bzl, as in a real crate; the warden labels nothing else.
+        self.rule("app", 'load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_join", "rattle_library")\n'
+                         'rattle_binary(name = "app", deps = [])\n'
                          'rattle_binary(name = "loose", proved = False)\n'
                          'rattle_binary(name = "classic", axioms = ["Prim.Axiom.lem"])\n'
                          'rattle_library(name = "partial", unproved = ["mem-unproved"])\n'
@@ -30,6 +32,14 @@ class Verdict(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.root)
+        if getattr(self, "outside", None):
+            shutil.rmtree(self.outside)
+
+    def bazel_bin(self):
+        """bazel-bin as Bazel leaves it: a link to an output folder outside the module."""
+        self.outside = tempfile.mkdtemp()
+        os.symlink(self.outside, os.path.join(self.root, "bazel-bin"))
+        return self.outside
 
     def rule(self, pkg, text):
         os.makedirs(os.path.join(self.root, pkg), exist_ok=True)
@@ -49,7 +59,7 @@ class Verdict(unittest.TestCase):
         self.assertEqual(self.label_of("//app:loose"), "unproved")
 
     def test_axioms_from_rule_and_file(self):
-        out = os.path.join(self.root, "bazel-bin", "app")
+        out = os.path.join(self.bazel_bin(), "app")
         os.makedirs(out)
         with open(os.path.join(out, "classic.verdict.axioms"), "w") as f:
             f.write("Prim.Axiom.lem\napp::ffi::*\n")
@@ -142,6 +152,107 @@ class Verdict(unittest.TestCase):
             del os.environ["FAKE_BAZEL_EXIT"]
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main(["verdict", "--root", self.root, "--", sys.executable, "-c", "pass"]), 1)
+
+    # Each way a build can exit 0 without running a proof must give no-verdict, never proved.
+    def test_rc_options_that_build_nothing_or_swap_rattle(self):
+        for opt in ("--build=false", "--build=0", "--noexperimental_run_validations", "--override_module=rattle=/evil",
+                    "--override_repository=rattle=/evil", "--registry=https://example.invalid", "--extra_toolchains=//x:t",
+                    "--output_base=/w/out", "--check_up_to_date", "--build_tests_only"):
+            with self.subTest(opt=opt):
+                rc = CLEAN + ["INFO: Reading rc options for 'build' from /w/.bazelrc:", "  'build' options: " + opt]
+                self.assertEqual(self.label_of("//app:app", announced=rc), "no-verdict")
+                self.assertEqual(self.label_of("//app:app", extra=(opt,)), "no-verdict")
+
+    def test_excluded_target_after_double_dash(self):
+        self.assertEqual(label(0, ["bazel", "build", "//app:app", "--", "-//app:app"], root=self.root,
+                               announced=CLEAN)["label"], "no-verdict")
+
+    def test_rule_must_come_from_upstream_rules(self):
+        self.rule("fork", 'load("//tools:fork.bzl", "rattle_binary")\nrattle_binary(name = "app")\n')
+        self.assertEqual(self.label_of("//fork:app"), "no-verdict")
+        self.rule("bare", 'rattle_binary(name = "app")\n')
+        self.assertEqual(self.label_of("//bare:app"), "no-verdict")
+        self.rule("renamed", 'load("@rattle//bazel:rules.bzl", rattle_binary = "rattle_library")\nrattle_binary(name = "app")\n')
+        self.assertEqual(self.label_of("//renamed:app"), "no-verdict")
+
+    def test_module_that_remaps_rattle(self):
+        for text in ('bazel_dep(name = "rattle")\nlocal_path_override(module_name = "rattle", path = "evil")\n',
+                     'bazel_dep(name = "evil", repo_name = "rattle")\n', 'include("//:more.MODULE.bazel")\n'):
+            with self.subTest(text=text):
+                with open(os.path.join(self.root, "MODULE.bazel"), "w") as f:
+                    f.write(text)
+                self.assertEqual(self.label_of("//app:app"), "no-verdict")
+        with open(os.path.join(self.root, "MODULE.bazel"), "w") as f:
+            f.write('module(name = "crate")\nbazel_dep(name = "rattle", version = "1.0")\n')
+        self.assertEqual(self.label_of("//app:app"), "proved")
+
+    def test_upstream_itself_may_load_its_own_rules(self):
+        with open(os.path.join(self.root, "MODULE.bazel"), "w") as f:
+            f.write('module(name = "rattle")\n')
+        self.rule("own", 'load("//bazel:rules.bzl", "rattle_binary")\nrattle_binary(name = "app")\n')
+        self.assertEqual(self.label_of("//own:app"), "proved")
+
+    def test_bazel_bin_must_be_bazels_link(self):
+        self.rule("ffi", 'load("@rattle//bazel:rules.bzl", "rattle_binary")\nrattle_binary(name = "app", cc_deps = [":c"])\n')
+        # A committed bazel-bin folder holding an empty axioms file must not stand in for the build's output.
+        os.makedirs(os.path.join(self.root, "bazel-bin", "ffi"))
+        open(os.path.join(self.root, "bazel-bin", "ffi", "app.verdict.axioms"), "w").close()
+        self.assertEqual(self.label_of("//ffi:app"), "no-verdict")
+        shutil.rmtree(os.path.join(self.root, "bazel-bin"))
+        os.makedirs(os.path.join(self.root, "committed", "ffi"))
+        open(os.path.join(self.root, "committed", "ffi", "app.verdict.axioms"), "w").close()
+        os.symlink("committed", os.path.join(self.root, "bazel-bin"))
+        self.assertEqual(self.label_of("//ffi:app"), "no-verdict")
+
+    def test_foreign_code_is_never_plain_proved(self):
+        self.rule("ffi", 'load("@rattle//bazel:rules.bzl", "rattle_binary")\nrattle_binary(name = "app", rust_deps = [":r"])\n')
+        os.makedirs(os.path.join(self.bazel_bin(), "ffi"))
+        open(os.path.join(self.outside, "ffi", "app.verdict.axioms"), "w").close()
+        v = label(0, ["bazel", "build", "//ffi:app"], root=self.root, announced=CLEAN)
+        self.assertEqual(v["label"], "proved-with-axioms")
+        self.assertTrue(v["axioms"])
+
+    def stand_in(self):
+        """A stand-in bazel that records each run and the wrapper setting it saw."""
+        bin_dir = os.path.join(self.root, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        fake, self.ran = os.path.join(bin_dir, "bazel"), os.path.join(self.root, "ran")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\n"
+                    "echo \"skip=$BAZELISK_SKIP_WRAPPER\" >> %s\n"
+                    "echo \"INFO: Options provided by the client:\"\n"
+                    "echo \"  Inherited 'common' options: --isatty=0\"\n" % self.ran)
+        os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+        return fake
+
+    def cli(self, fake):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = main(["verdict", "--root", self.root, "--", fake, "build", "//app:app"])
+        return code, out.getvalue()
+
+    def test_bazelisk_wrapper_is_skipped(self):
+        code, out = self.cli(self.stand_in())
+        self.assertEqual(code, 0, out)
+        with open(self.ran) as f:
+            self.assertEqual(f.read(), "skip=1\n")
+
+    def test_wrapper_files_stop_the_run(self):
+        for path, text in (("tools/bazel", "#!/bin/sh\n"), (".bazeliskrc", "BAZELISK_BASE_URL=https://example.invalid\n"),
+                           (".bazelversion", "someone/7.4.1\n")):
+            with self.subTest(path=path):
+                fake = self.stand_in()
+                full = os.path.join(self.root, path)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w") as f:
+                    f.write(text)
+                code, out = self.cli(fake)
+                os.unlink(full)
+                self.assertEqual(code, 1, out)
+                self.assertIn("verdict: no-verdict", out)
+                self.assertFalse(os.path.exists(self.ran), "the build ran although a wrapper could replace Bazel")
+                self.assertEqual(self.label_of("//app:app"), "proved")
+
 
 if __name__ == "__main__":
     unittest.main()
