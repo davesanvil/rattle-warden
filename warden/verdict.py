@@ -1,10 +1,15 @@
 # Copyright 2026 rattle-warden contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Turn one Rattle build into an honest evidence label.
+"""Turn one Rattle build that the warden ran itself into an honest evidence label.
 
-docs/REFERENCE.md: go by Bazel's exit status, not by whether NAME.verdict exists, since a failed build
-leaves the last good one in place. A `.dev` run "gives no verdict". `proved = False` and
-`rattle build --unproved` guarantee nothing. Axioms a verdict trusts are in the rule's `axioms`
+A label above no-verdict needs all of: the warden ran `bazel build` on exactly one target, Bazel
+exited 0, nothing on the command line or in the module's .bazelrc skips validation actions (proofs
+are validation actions in rules.bzl), and the target is a rattle_library or rattle_binary whose
+proof settings are plain literals. Anything else is no-verdict, because nothing showed a proof ran.
+
+Upstream (docs/REFERENCE.md, bazel/rules.bzl): go by Bazel's exit status, not by whether NAME.verdict
+exists; a `.dev` run gives no verdict; `proved = False`, `--unproved` and `--output_groups=code`
+prove nothing; rattle_join and rattle_exports have no verdict; axioms are in the rule's `axioms`
 and in NAME.verdict.axioms.
 """
 
@@ -15,13 +20,7 @@ import sys
 from . import rattle
 
 LABELS = ("proved", "proved-with-axioms", "partially-proved", "unproved", "no-verdict", "failed")
-
-
-def _target(args):
-    for a in args:
-        if a.startswith("//") or (a.startswith(":") and len(a) > 1) or a.startswith("@"):
-            return a
-    return None
+PROVING_RULES = ("rattle_library", "rattle_binary")
 
 
 def _split(label):
@@ -39,51 +38,76 @@ def _rule(root, pkg, name):
                 rules = rattle.parse_build(f.read(), path)["rules"]
             for r in rules.values():
                 if r["kwargs"].get("name") == name:
-                    return r["kwargs"]
+                    return r
     return None
 
 
-def label(exit_code, command=(), target=None, root=".", bazel_bin=None):
-    """Return {"label", "target", "exit_code", "axioms", "unproved", "notes"}."""
-    target = target or _target(command)
+def _rc_risks(root):
+    """Flags in the module's own rc files that skip proofs or trust a foreign cache or compiler."""
+    risks = []
+    for name in (".bazelrc", "user.bazelrc"):
+        path = os.path.join(root, name)
+        if os.path.exists(path):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                risks += ["%s: %s" % (name, line) for line in rattle.bazelrc_risks(f.read())]
+    return risks
+
+
+def _no(out, why):
+    out["label"] = "no-verdict"
+    out["notes"].append(why)
+    return out
+
+
+def label(exit_code, command, root=".", bazel_bin=None, target=None):
+    """Return {"label", "target", "exit_code", "axioms", "unproved", "notes"} for a build the warden ran."""
     out = {"label": None, "target": target, "exit_code": exit_code, "axioms": [], "unproved": [], "notes": []}
     if exit_code != 0:
         out["label"] = "failed"
         out["notes"].append("the build failed, so nothing it left in bazel-bin counts")
         return out
-    if "--unproved" in command:
-        out["label"] = "no-verdict"
-        out["notes"].append("`--unproved` skips every proof")
-        return out
-    if not target:
-        out["label"] = "no-verdict"
-        out["notes"].append("no Bazel target found in the command, so no rule to read")
-        return out
-    pkg, name = _split(target)
-    if name.endswith((".dev", ".tests.dev")):
-        out["label"] = "no-verdict"
-        out["notes"].append("a .dev run gives no verdict")
-        return out
-    kwargs = _rule(root, pkg, name)
-    if kwargs is None:
-        out["label"] = "no-verdict"
-        out["notes"].append("no rule named %s in %s, so its proof settings are unknown" % (name, pkg or "the root package"))
-        return out
+    if not command or os.path.basename(command[0]) not in ("bazel", "bazelisk") or "build" not in command[1:]:
+        return _no(out, "the warden only labels a `bazel build` that it ran itself")
+    args = command[command.index("build") + 1:]
+    targets = [a for a in args if not a.startswith("-")]
+    skipping = [a for a in args if rattle.BAZELRC_RED.search(a)]
+    if skipping:
+        return _no(out, "these flags skip proofs or trust another cache or compiler: " + " ".join(skipping))
+    if len(targets) != 1 or not targets[0].startswith(("//", ":")) or "..." in targets[0] or "*" in targets[0]:
+        return _no(out, "build exactly one target, such as //pkg:name, to get a label")
+    if target and target != targets[0]:
+        return _no(out, "--target %s is not the target that was built (%s)" % (target, targets[0]))
+    out["target"] = targets[0]
+    risks = _rc_risks(root)
+    if risks:
+        return _no(out, "the module's rc files skip proofs or trust another cache or compiler: " + "; ".join(risks))
+    pkg, name = _split(targets[0])
+    if name.endswith(".dev"):
+        return _no(out, "a .dev run gives no verdict")
+    rule = _rule(root, pkg, name)
+    if rule is None:
+        return _no(out, "no rule named %s in %s, so its proof settings are unknown" % (name, pkg or "the root package"))
+    if rule["func"] not in PROVING_RULES:
+        return _no(out, "%s is a %s; the warden labels only rattle_library and rattle_binary" % (name, rule["func"]))
+    kwargs = rule["kwargs"]
+    computed = [k for k in ("proved", "proves_on_build", "unproved", "unproved_tests", "axioms", "**")
+                if isinstance(kwargs.get(k), dict) and "expr" in kwargs[k]]
+    if computed:
+        return _no(out, "settings computed at load time can't be read: " + ", ".join(computed))
     if kwargs.get("proved", True) is False:
         out["label"] = "unproved"
         out["notes"].append("the rule says proved = False; nothing is guaranteed, even for safe code")
         return out
     if kwargs.get("proves_on_build", True) is False:
-        out["label"] = "no-verdict"
-        out["notes"].append("proves_on_build = False; a build alone does not check its proofs")
-        return out
+        return _no(out, "proves_on_build = False; a build alone does not check its proofs")
     for key in ("unproved", "unproved_tests"):
         v = kwargs.get(key)
         if isinstance(v, (list, tuple)):
             out["unproved"].extend(x for x in v if isinstance(x, str))
-    axioms = [x for x in kwargs.get("axioms") or [] if isinstance(x, str)] if isinstance(kwargs.get("axioms"), (list, tuple)) else []
+    axioms = [x for x in kwargs.get("axioms") or [] if isinstance(x, str)]
     listed = os.path.join(bazel_bin or os.path.join(root, "bazel-bin"), pkg, name + ".verdict.axioms")
     if os.path.exists(listed):
+        # Current only because this run built the target and exited 0 (REFERENCE.md).
         with open(listed, encoding="utf-8", errors="replace") as f:
             axioms.extend(l.strip() for l in f if l.strip())
         out["notes"].append("read %s" % os.path.relpath(listed, root))
@@ -97,11 +121,14 @@ def label(exit_code, command=(), target=None, root=".", bazel_bin=None):
         out["label"] = "proved-with-axioms"
     else:
         out["label"] = "proved"
-    out["notes"].append("the proof ends at Rattle's x86/Linux model and trusts its front end (docs/THREAT_MODEL.md)")
+    out["notes"].append("the proof ends at Rattle's x86/Linux model and trusts its front end, AnTT and the build (docs/THREAT_MODEL.md)")
     return out
 
 
 def run(command, root="."):
-    """Run a build command, streaming its output, and return its exit code."""
-    proc = subprocess.run(command, cwd=root, stdout=sys.stderr, stderr=sys.stderr)
-    return proc.returncode
+    """Run a build command, streaming its output to stderr, and return its exit code."""
+    try:
+        return subprocess.run(command, cwd=root, stdout=sys.stderr, stderr=sys.stderr).returncode
+    except FileNotFoundError:
+        print("warden: command not found: %s" % command[0], file=sys.stderr)
+        return 127

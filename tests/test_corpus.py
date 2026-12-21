@@ -49,6 +49,22 @@ class Corpus(unittest.TestCase):
         self.assertEqual(result["findings"], [])
 
 
+@unittest.skipUnless(ROOT and os.path.isdir(os.path.join(ROOT or "", ".git")), "set RATTLE_SRC to a rattle git checkout")
+class GitMatchesFolder(unittest.TestCase):
+    def test_same_files_and_link_contents(self):
+        git, folder = source.GitCommit(ROOT, "HEAD"), source.Folder(ROOT)
+        gi, fi = git.files(), folder.files()
+        # Compare paths under rattle/, which the CI's sparse checkout holds on disk.
+        gi = {p for p in gi if p.startswith("rattle/")}
+        fi = {p for p in fi if p.startswith("rattle/")}
+        self.assertEqual(gi, fi)
+        self.assertEqual(git.broken, {})
+        links = sorted(p for p in git.links if p.startswith("rattle/"))
+        self.assertGreater(len(links), 100)
+        for p in links[::max(1, len(links) // 25)]:  # a spread of links, chains included
+            self.assertEqual(git.read(p), folder.read(p), p)
+
+
 @unittest.skipUnless(ROOT and os.path.isdir(LANG or ""), "set RATTLE_SRC to a rattle checkout")
 class RealMutations(unittest.TestCase):
     """The README's own example: Vec::at, whose callers prove the index is in bounds."""

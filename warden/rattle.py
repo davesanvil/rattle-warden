@@ -422,7 +422,10 @@ def parse_build(text, path=""):
     return out
 
 
-BAZELRC_RED = re.compile(r"(disk_cache|remote_cache|remote_executor|//bazel:rattle\b|@rattle//bazel:rattle\b|checked=off)")
+# Caches and executors that could hand back forged results, a swapped compiler, and flags that skip the
+# validation actions that carry proofs (rules.bzl: "nor does building a library with --output_groups=code").
+BAZELRC_RED = re.compile(r"(disk_cache|remote_cache|remote_executor|//bazel:rattle\b|@rattle//bazel:rattle\b|checked=off"
+                         r"|norun_validations|run_validations(=|\s+)(false|0|no)\b|output_groups|\bnobuild\b)")
 
 
 BZL_RED = re.compile(r"\b(proved|proves_on_build)\s*=\s*False\b|\b(unproved|unproved_tests|axioms|cc_deps|rust_deps)\s*=")

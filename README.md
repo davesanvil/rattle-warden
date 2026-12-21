@@ -17,7 +17,12 @@ change into three piles:
 |---|---|---|
 | **RED** | A passing build would now mean less | Need a reason for each, or undo it |
 | **READ** | The promise changed | Read the before and after |
-| **SKIP** | Proofs, and code under an unchanged contract | Don't read: AnTT checks them |
+| **SKIP** | Proofs, and code under an unchanged contract that a rule is known to prove | Skip, if you accept Rattle's trusted base: AnTT checks them |
+
+SKIP is conditional. It trusts what Rattle trusts: its front end, AnTT, the build system and caches,
+and the x86/Linux model ([THREAT_MODEL.md](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md)),
+and it is given only when a `rattle_library` or `rattle_binary` in the package is known to prove the file.
+When coverage can't be established (a macro, a computed setting), a change is READ instead.
 
 Pure Python 3.10+, standard library only. It doesn't need the Rattle toolchain to review, so it runs in any CI.
 
@@ -64,8 +69,10 @@ List everything a first review of a crate must read (a diff from nothing):
 warden surface path/to/crate
 ```
 
-Label a build with what it actually proves. It reads the exit status, never stale `bazel-bin` files,
-and the rule's `proved`, `unproved`, `axioms` and `NAME.verdict.axioms`:
+Label a build with what it actually proves. The warden runs the build itself and gives a label above
+`no-verdict` only for a `bazel build` of exactly one `rattle_library` or `rattle_binary` that exited 0,
+with no flag or `.bazelrc` line that skips validation actions (where proofs run) or trusts another cache,
+and with literal proof settings. It reads `proved`, `unproved`, `axioms` and `NAME.verdict.axioms`:
 
 ```sh
 warden verdict --root path/to/module -- bazel build //pkg:name
@@ -77,7 +84,7 @@ In GitHub Actions, on pull requests:
 ```yaml
 - uses: actions/checkout@v4
   with: { fetch-depth: 0 }
-- uses: davesanvil/rattle-warden@v0
+- uses: davesanvil/rattle-warden@main   # or a commit SHA
   with: { fail-on: red }
 ```
 
@@ -90,31 +97,36 @@ Every rule comes from Rattle's own documents; the source cites them.
 
 | Change | Level | Why (upstream) |
 |---|---|---|
-| Public `ensures`, `panics_only_if`, `total_if`, `always`, `spec`... removed, or set to `⊤` | RED | The function promises less |
+| Public `ensures`, `panics_only_if`, `total_if`, `always`, `spec`... removed; `ensures` or `panics_only_if` set to `⊤`; `total_if` set to `⊥` or loosened from `⊤` | RED | The function promises less (each clause has its own direction) |
 | New public `requires`, or one set to `⊥` | RED | Callers owe more; an impossible `requires` "proves anything" |
 | `panics_only_if { ⊥ }` loosened; `#[total]` or `#[never_panics]` dropped; `#[partial]` or `#[unconfined]` added; crate `#![total]` dropped | RED | Runs forever, panics or does I/O where it couldn't |
 | Foreign (`extern "C"`/`"Rust"`) function added or changed, `#[link_name]` included | RED | "Each foreign function's contract becomes an axiom" |
 | `proved = False`, `proves_on_build = False`, new `unproved`, `unproved_tests`, `axioms`, `cc_deps`, `rust_deps` | RED | Proofs skipped or assumptions added (rules.bzl) |
 | `axiom` declared in any `.antt` | RED | A proof may assume it |
-| `.bazelrc` gains a disk or remote cache, or swaps the compiler; a `.bzl` macro gains `proved = False`, `axioms`... | RED | "Do not share AnTT's or Bazel's cache"; a macro sets every rule that uses it |
+| `.bazelrc` gains a disk or remote cache, swaps the compiler, or skips validations (`--norun_validations`, `--output_groups`); a `.bzl` macro gains `proved = False`, `axioms`... | RED | "Do not share AnTT's or Bazel's cache"; proofs are validation actions; a macro sets every rule that uses it |
 | A BUILD file it can't read | RED | Fails closed: it may turn proofs off |
 | Code changed in an unproved crate or module | RED | No proof covers it |
+| A trait impl's method gains `#[unconfined]` or `#[partial]` | RED | "An impl adds only when it ends and what it does"; whoever names it inherits that |
 | Public clause changed, signature changed, new public promise, public types and constants, `specs/`, `lemmas/`, AnTT libraries, ghost blocks, `deps`, `logic`, `processor`, settings computed by `select()` or variables | READ | This is the promise; a person judges it |
-| `proofs/`, private functions, code under an unchanged contract, a public function moved to another file with the same contract | SKIP | Checked by AnTT when the build passes |
+| A private function's termination or effects (`#[total]`, `#[partial]`, `#[unconfined]`, `total_if`, `spec`...); code where no rule is known to prove it | READ | These marks can travel to callers; coverage must be established, not assumed |
+| `proofs/`, a private function's `requires`/`ensures`, code under an unchanged contract, a public function moved to another file with the same contract | SKIP | Callers' and its own proofs check them when the build passes |
 
 Rule settings are read through module-level constants and `**OPTIONS` dicts, so `NO = False` then
 `proved = NO` is still RED.
 
 It reads Rattle lexically (comments, strings, raw strings, nested generics, `impl`/`trait`/`mod`/`extern`
-blocks). On the upstream tree it reads 8,002 `.rt` files and 82,595 functions in about 11 seconds on 4 cores.
+blocks). On the upstream tree it reads 8,002 `.rt` files and 82,595 functions in 11 to 14 seconds on 4 cores.
+Folder and git modes agree on all 53,493 relevant upstream files, including 1,201 symlinks and their chains.
 Two functions in one deliberately odd raw-identifier test can't be read, and are reported, never skipped.
 
 ## How it compares
 
 Every proof tool that agents drive has met this problem. The Verus guide says LLMs "sometimes cheat to
-make proofs pass" and recommends a cheat checker; VeruSAGE measured 2 to 14% of tasks cheated without one,
-and under 1.5% with one. Verus projects use `lynette` (AutoVerus) to require identical specs, plus checks
+make proofs pass" and recommends a cheat checker. In VeruSAGE's agent study (arXiv 2512.18436), GPT-5,
+Sonnet 4.5 and Sonnet 4 cheated on 2%, 7% and 14% of proof tasks without one, and under 1.5% when prompted to use one. Verus projects use `lynette` (AutoVerus) to require identical specs, plus checks
 for net-new `assume`, `admit`, `external_body` and `axiom`. Lean benchmarks check `#print axioms`.
+
+As their documentation describes them:
 
 | | Verus cheat checkers | Lean `#print axioms` | **rattle-warden** |
 |---|---|---|---|
@@ -136,8 +148,10 @@ trust surface is the contracts, specs and build rules. We found no equivalent fo
 
 ## Building the Rattle toolchain
 
-`toolchain/rattle-toolchain.sh` bootstraps Rattle in a throwaway container, as upstream advises
-(x86-64 with AVX2, 32 GiB, 4 to 10 hours): `preflight`, `image`, `bootstrap`, then `shell`.
+`toolchain/rattle-toolchain.sh` bootstraps Rattle in a throwaway container, as upstream advises:
+`preflight`, `image`, `bootstrap`, then `shell`. Upstream needs x86-64 with AVX2 and 32 GiB, and quotes
+4 to 6 hours on 12 cores; expect longer on fewer. Set `RATTLE_REF` to a commit SHA for a reproducible,
+verified checkout; tool versions float to the newest and are recorded in `versions.txt`.
 
 ## Tests
 

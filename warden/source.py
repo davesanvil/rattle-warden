@@ -67,7 +67,7 @@ class GitCommit:
         self.repo, self.ref = repo, ref
         self.label = ref
         self._ids = None
-        self.links = {}
+        self.links, self.broken = {}, {}
 
     def _git(self, *args, data=None):
         return subprocess.run(["git", "-C", self.repo] + list(args), input=data, capture_output=True, check=True).stdout
@@ -75,7 +75,7 @@ class GitCommit:
     def files(self):
         if self._ids is None:
             out = self._git("ls-tree", "-r", "-z", "--full-tree", self.ref)
-            blobs, links = {}, {}
+            blobs, linkoids = {}, {}
             for entry in out.split(b"\0"):
                 if not entry:
                     continue
@@ -83,24 +83,57 @@ class GitCommit:
                 mode, kind, oid = meta.split()
                 path = path.decode("utf-8", "replace")
                 if kind == b"blob":
-                    blobs[path] = oid.decode()
-                    if mode == b"120000" and relevant(path):
-                        links[path] = oid.decode()
-            # Upstream links crate sources into third_party/; a link reads as its target, so a change shows at both.
-            targets = {}
-            if links:
-                lines = self._git("cat-file", "--batch", data="".join(o + "\n" for o in links.values()).encode())
-                for path, oid in links.items():
-                    head, _, lines = lines.partition(b"\n")
+                    if mode == b"120000":
+                        linkoids[path] = oid.decode()
+                    else:
+                        blobs[path] = oid.decode()
+            # Read every link's target in one batch; upstream links crate sources into third_party/, in chains.
+            raw = {}
+            if linkoids:
+                data = self._git("cat-file", "--batch", data="".join(o + "\n" for o in linkoids.values()).encode())
+                for path, oid in linkoids.items():
+                    head, _, data = data.partition(b"\n")
                     size = int(head.split()[2])
-                    target, lines = lines[:size].decode("utf-8", "replace"), lines[size + 1:]
-                    targets[path] = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
-            self.links = {p: t for p, t in targets.items() if t in blobs}
-            self._ids = {p: blobs[self.links.get(p, p)] for p in blobs if relevant(p) and (p not in links or p in self.links)}
+                    raw[path], data = data[:size].decode("utf-8", "replace"), data[size + 1:]
+            self.links, self.broken = {}, {}
+            for path in linkoids:
+                if not relevant(path):
+                    continue
+                target, why = self._resolve(path, raw, blobs)
+                if target:
+                    self.links[path] = target
+                else:
+                    self.broken[path] = why
+            self._ids = {p: o for p, o in blobs.items() if relevant(p)}
+            self._ids.update({p: blobs[t] for p, t in self.links.items()})
+            # A link we can't follow still counts as a file, so a change to it is never silent.
+            self._ids.update({p: "link:" + linkoids[p] for p in self.broken})
         return self._ids
+
+    @staticmethod
+    def _resolve(path, raw, blobs, limit=40):
+        """Follow file and folder links inside the tree, as the filesystem would. (target, None) or (None, why)."""
+        for _ in range(limit):
+            if path in blobs:
+                return path, None
+            parts = path.split("/")
+            for i in range(len(parts), 0, -1):
+                prefix = "/".join(parts[:i])
+                if prefix in raw:
+                    rest = "/".join(parts[i:])
+                    target = posixpath.normpath(posixpath.join(posixpath.dirname(prefix), raw[prefix]))
+                    if target.startswith("../") or target == ".." or raw[prefix].startswith("/"):
+                        return None, "points outside the repository"
+                    path = posixpath.join(target, rest) if rest else target
+                    break
+            else:
+                return None, "points to a missing file"
+        return None, "is a link cycle"
 
     def read(self, path):
         self.files()
+        if path in self.broken:
+            raise ValueError("this link %s" % self.broken[path])
         path = self.links.get(path, path)
         return self._git("show", "%s:%s" % (self.ref, path)).decode("utf-8", "replace")
 

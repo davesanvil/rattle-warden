@@ -63,10 +63,10 @@ def main(argv=None):
     s.add_argument("tree")
     s.add_argument("--json", action="store_true")
 
-    v = sub.add_parser("verdict", help="label one build: proved, proved-with-axioms, partially-proved, unproved, no-verdict or failed")
+    v = sub.add_parser("verdict", help="run one bazel build and label it: proved, proved-with-axioms, "
+                                       "partially-proved, unproved, no-verdict or failed")
     v.add_argument("--root", default=".", help="the Bazel module's root (default: .)")
-    v.add_argument("--exit-code", type=int, help="exit status of a build you already ran")
-    v.add_argument("--target", help="the Bazel label, if not in the command")
+    v.add_argument("--target", help="fail unless this is the label that was built")
     v.add_argument("--bazel-bin", help="where to find NAME.verdict.axioms (default: ROOT/bazel-bin)")
     v.add_argument("--json", action="store_true")
     v.add_argument("command", nargs=argparse.REMAINDER, help="-- bazel build //pkg:name, run for you")
@@ -86,12 +86,9 @@ def main(argv=None):
         return worst if worst >= threshold else 0
 
     command = a.command[1:] if a.command[:1] == ["--"] else a.command
-    if command:
-        code = verdict.run(command, a.root)
-    elif a.exit_code is not None:
-        code = a.exit_code
-    else:
-        p.error("verdict needs --exit-code or a command after --")
-    v = verdict.label(code, command, a.target, a.root, a.bazel_bin)
+    if not command:
+        p.error("verdict runs the build itself: warden verdict -- bazel build //pkg:name")
+    code = verdict.run(command, a.root)
+    v = verdict.label(code, command, a.root, a.bazel_bin, a.target)
     sys.stdout.write(json.dumps(v, indent=2) + "\n" if a.json else _verdict_text(v))
     return 0 if v["label"] in ("proved", "proved-with-axioms") else 1

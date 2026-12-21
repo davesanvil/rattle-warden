@@ -226,6 +226,32 @@ class Mutations(unittest.TestCase):
         self.edit("src/checks.rt", "#[test]\n", "")
         self.assertFinding("read", "attrs")
 
+    def test_total_if_true_is_the_strongest(self):
+        self.edit("src/lib.rt", "    panics_only_if { ⊥ }\n", "    panics_only_if { ⊥ }\n    total_if { amount < 5 }\n")
+        shutil.copy(os.path.join(self.head, "src", "lib.rt"), os.path.join(self.base, "src", "lib.rt"))
+        self.edit("src/lib.rt", "total_if { amount < 5 }", "total_if { ⊤ }")
+        self.assertEqual([f["level"] for f in self.run_review()], ["read"])
+
+    def test_total_if_false_is_red(self):
+        self.edit("src/lib.rt", "    panics_only_if { ⊥ }\n", "    panics_only_if { ⊥ }\n    total_if { ⊤ }\n")
+        shutil.copy(os.path.join(self.head, "src", "lib.rt"), os.path.join(self.base, "src", "lib.rt"))
+        self.edit("src/lib.rt", "total_if { ⊤ }", "total_if { amount < 5 }")
+        self.assertFinding("red", "clause-changed")
+
+    def test_trait_impl_effects_are_surface(self):
+        self.edit("src/lib.rt", "impl Account for u64 {\n    fn balance", "impl Account for u64 {\n    #[unconfined]\n    fn balance")
+        self.assertFinding("red", "attr-gained")
+
+    def test_private_fn_effects_are_read(self):
+        self.edit("src/lib.rt", "fn helper(x: u64) -> u64\n", "#[partial]\nfn helper(x: u64) -> u64\n")
+        self.assertFinding("read", "internal-effects")
+
+    def test_unknown_coverage_is_read_not_skip(self):
+        self.write("BUILD.bazel", 'load("//my:defs.bzl", "my_crate")\n\nmy_crate(name = "ledger")\n')
+        shutil.copy(os.path.join(self.head, "BUILD.bazel"), os.path.join(self.base, "BUILD.bazel"))
+        self.edit("src/limits.rt", "if x > hi { hi } else { x }", "x.min(hi)")
+        self.assertEqual([(f["level"], f["code"]) for f in self.run_review()], [("read", "unknown-coverage")])
+
     def test_unreadable_build_is_red(self):
         self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",,')
         self.assertFinding("red", "unread")

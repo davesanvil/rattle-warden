@@ -92,18 +92,32 @@ class Side:
         return self._build[crate]
 
     def coverage(self, crate):
-        """(proved, unproved modules) for a crate: proved unless every rule there says proved = False."""
-        rules = [r for r in self.build(crate).values() if "name" in r["kwargs"]]
+        """(covered, unproved modules) for a crate. covered is True only when a rule is known to prove it.
+
+        True: a rattle_library or rattle_binary in the package proves its sources (every rule there
+        takes the package's src/). False: every such rule says proved = False. None: no such rule,
+        or a setting is computed, so coverage can't be established and nothing gets SKIP for it.
+        """
+        rules = [r for r in self.build(crate).values() if r["func"] in CRATE_RULES and isinstance(r["kwargs"].get("name"), str)]
         if not rules:
-            return True, set()
-        proved = any(r["kwargs"].get("proved", True) is not False for r in rules)
+            return None, set()
         unproved = set()
         for r in rules:
+            kw = r["kwargs"]
+            if "**" in kw or _computed(kw.get("proved")) or _computed(kw.get("unproved")):
+                return None, set()
             for key in ("unproved", "unproved_tests"):
-                v = r["kwargs"].get(key)
+                v = kw.get(key)
                 if isinstance(v, (list, tuple)):
                     unproved.update(x for x in v if isinstance(x, str))
-        return proved, unproved
+        return any(r["kwargs"].get("proved", True) is not False for r in rules), unproved
+
+
+CRATE_RULES = ("rattle_library", "rattle_binary")
+
+
+def _computed(v):
+    return isinstance(v, dict) and "expr" in v
 
 
 def _clause_key(c):
@@ -126,15 +140,25 @@ def _review_fn(path, before, after, covered):
         return out
 
     # Either side counts, so making a function private or dropping #[test] still shows.
-    surface = any(x and (x["public"] or x["test"]) for x in (before, after))
+    # Either side counts, so making a function private or dropping #[test] still shows. A trait impl's
+    # method adds "when it ends and what it does", and whoever names the impl inherits that.
+    surface = any(x and (x["public"] or x["test"] or x["trait_impl"]) for x in (before, after))
     if not surface:
         if before and after and _same(before, after):
             return out
-        if covered:
-            out.append(finding(SKIP, "internal", path, "%s: internal, its callers' proofs check it" % where, line))
-        else:
+        effects = _effects(before) != _effects(after)
+        if covered is False:
             out.append(finding(RED, "uncovered-code", path,
                                "%s: changed in code that no proof covers (proved = False or an unproved module)" % where, line))
+        elif covered is None:
+            out.append(finding(READ, "unknown-coverage", path,
+                               "%s: changed, and no rule here is known to prove it; check the BUILD file" % where, line))
+        elif effects:
+            # Callers' proofs still check the contract, but termination and effect marks can travel to them.
+            out.append(finding(READ, "internal-effects", path, "%s: internal, but when it ends or what it does changed" % where,
+                               line, _show(before), _show(after)))
+        else:
+            out.append(finding(SKIP, "internal", path, "%s: internal; its callers' proofs check its contract" % where, line))
         return out
 
     if before is None:
@@ -193,22 +217,41 @@ def _review_fn(path, before, after, covered):
                                    line, " ".join(olds), None))
             continue
         old, new = " ".join(olds), " ".join(news)
+        # Each clause has its own direction (REFERENCE.md "Each clause"): `total_if { ⊤ }` is the
+        # strongest, it always ends, while `ensures { ⊤ }` and `panics_only_if { ⊤ }` promise nothing.
         if kind.startswith("requires") and new in IMPOSSIBLE:
             msg, level = "precondition is now impossible, so the proof holds vacuously", RED
-        elif not kind.startswith("requires") and kind != "ghost" and new in VACUOUS:
-            msg, level = "clause now says nothing", RED
+        elif kind == "total_if" and new in IMPOSSIBLE:
+            msg, level = "no longer promises to end", RED
+        elif kind == "total_if" and old in VACUOUS:
+            msg, level = "always ended before, and now only sometimes", RED
         elif kind == "panics_only_if" and old in IMPOSSIBLE:
             msg, level = "could not panic before, and now may", RED
+        elif kind not in ("total_if", "ghost", "spec") and not kind.startswith("requires") and new in VACUOUS:
+            msg, level = "clause now says nothing", RED
         else:
             msg, level = "clause changed; compare before and after", READ
         out.append(finding(level, "clause-changed", path, "%s: `%s` %s" % (where, name, msg), line, old, new))
 
     if not out and before["body"] != after["body"]:
-        if covered:
+        if covered is True:
             out.append(finding(SKIP, "code", path, "%s: code changed under the same contract; the proof checks it" % where, line))
+        elif covered is None:
+            out.append(finding(READ, "unknown-coverage", path, "%s: code changed, and no rule here is known to prove it" % where, line))
         else:
             out.append(finding(RED, "uncovered-code", path, "%s: code changed and no proof covers it" % where, line))
     return out
+
+
+EFFECT_ATTRS = {"total", "partial", "never_panics", "unconfined"}
+EFFECT_CLAUSES = {"total_if", "panics_only_if", "spec", "always", "canceled"}
+
+
+def _effects(fn):
+    if not fn:
+        return None
+    return (sorted(rattle.attr_names(fn["attrs"]) & EFFECT_ATTRS),
+            sorted((c["kind"], c["label"], c["body"]) for c in fn["clauses"] if c["kind"] in EFFECT_CLAUSES))
 
 
 def _same(a, b):
@@ -373,12 +416,13 @@ def review(base_tree, head_tree):
                 if path.endswith(".antt"):
                     findings.extend(_review_antt(path, role, base, head))
                 elif path.endswith((".rt", ".rs")):
-                    proved, unproved = head.coverage(crate) if crate is not None else (False, set())
-                    covered = proved and role == "code" and _module(rel) not in unproved
+                    covered = _covered(head, crate, role, rel)
                     if path.endswith(".rt"):
                         findings.extend(_review_rt(path, base, head, covered))
-                    elif covered:
+                    elif covered is True:
                         findings.append(finding(SKIP, "rust-dialect", path, "Rust-dialect file changed; proved memory safe only"))
+                    elif covered is None:
+                        findings.append(finding(READ, "unknown-coverage", path, "Rust-dialect file changed; no rule here is known to prove it"))
                     else:
                         findings.append(finding(RED, "uncovered-code", path, "Rust-dialect file changed and no proof covers it"))
         except Exception as e:  # never let one bad file hide the rest
@@ -388,6 +432,16 @@ def review(base_tree, head_tree):
         f.pop("_fn", None)
     findings.sort(key=lambda f: (-LEVELS[f["level"]], f["path"], f.get("line") or 0))
     return {"base": base_tree.label, "head": head_tree.label, "changed_files": len(changed), "findings": findings}
+
+
+def _covered(head, crate, role, rel):
+    """True, False or None (unknown) for one source file."""
+    if crate is None or role != "code":
+        return None
+    proved, unproved = head.coverage(crate)
+    if proved is None:
+        return None
+    return proved and _module(rel) not in unproved
 
 
 def _match_moves(findings, head):
@@ -409,9 +463,8 @@ def _match_moves(findings, head):
             continue  # ambiguous: leave both for a person
         old, new = olds[0], news[0]
         crate = key[0]
-        proved, unproved = head.coverage(crate) if crate is not None else (False, set())
         role, rel = _role(new["path"], crate) if crate is not None else ("other", new["path"])
-        moved = _review_fn(new["path"], old["_fn"], new["_fn"], proved and role == "code" and _module(rel) not in unproved)
+        moved = _review_fn(new["path"], old["_fn"], new["_fn"], _covered(head, crate, role, rel))
         moved = [f for f in moved if f["code"] != "code"]
         for f in moved:
             f["message"] += " (moved from %s)" % old["path"]
