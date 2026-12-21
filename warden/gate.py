@@ -86,6 +86,28 @@ HEADER = ("old mode ", "new mode ", "deleted file mode", "new file mode", "simil
           "rename from ", "rename to ", "copy from ", "copy to ", "index ", "--- ", "+++ ", "Binary files ")
 
 
+def _unquote(path):
+    """Git's C-style quoting ("a/caf\\303\\251.py") back to the UTF-8 name."""
+    if not (len(path) >= 2 and path[0] == '"' and path[-1] == '"'):
+        return path
+    raw, i, body = bytearray(), 0, path[1:-1]
+    simple = {"n": 10, "t": 9, '"': 34, "\\": 92, "a": 7, "b": 8, "f": 12, "r": 13, "v": 11}
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\" and i + 1 < len(body):
+            nxt = body[i + 1]
+            if nxt in "01234567":
+                raw.append(int(body[i + 1:i + 4], 8))
+                i += 4
+                continue
+            raw.append(simple.get(nxt, ord(nxt)))
+            i += 2
+            continue
+        raw += ch.encode("utf-8")
+        i += 1
+    return raw.decode("utf-8", "replace")
+
+
 def parse_diff(text):
     """[{old, new, status, minus: [lines], plus: [lines], binary}] from `git diff` or a GitHub .diff.
 
@@ -106,18 +128,22 @@ def parse_diff(text):
             elif tag == "-":
                 old_left -= 1
                 cur["minus"].append(body)
+                cur["minus_at"].append(cur["hunks"])
             elif tag == "+":
                 new_left -= 1
                 cur["plus"].append(body)
+                cur["plus_at"].append(cur["hunks"])
             else:
                 raise DiffError("line %d: %r inside a hunk" % (n, line[:40]))
             if old_left < 0 or new_left < 0:
                 raise DiffError("line %d: hunk longer than its header says" % n)
             continue
         if line.startswith("diff --git "):
-            m = re.match(r"diff --git a/(.*) b/(.*)$", line)
-            cur = {"old": m.group(1) if m else "", "new": m.group(2) if m else "", "status": "modified",
-                   "minus": [], "plus": [], "binary": False, "hunks": 0, "mode": False, "whole": False}
+            m = re.match(r'diff --git ("(?:[^"\\]|\\.)*"|a/.*?) ("(?:[^"\\]|\\.)*"|b/.*)$', line)
+            old, new = (_unquote(m.group(1))[2:], _unquote(m.group(2))[2:]) if m else ("", "")
+            cur = {"old": old, "new": new, "status": "modified",
+                   "minus": [], "plus": [], "minus_at": [], "plus_at": [], "binary": False, "hunks": 0, "mode": False,
+                   "whole": False}
             files.append(cur)
         elif cur is None:
             raise DiffError("line %d: text before the first file header" % n)
@@ -138,15 +164,15 @@ def parse_diff(text):
         elif line.startswith("deleted file mode"):
             cur["status"] = "deleted"
         elif line.startswith(("rename from ", "copy from ")):
-            cur["status"], cur["old"] = "renamed", line.split(" from ", 1)[1]
+            cur["status"], cur["old"] = "renamed", _unquote(line.split(" from ", 1)[1])
         elif line.startswith(("rename to ", "copy to ")):
-            cur["new"] = line.split(" to ", 1)[1]
+            cur["new"] = _unquote(line.split(" to ", 1)[1])
         elif line.startswith("Binary files "):
             cur["binary"] = True
-        elif line.startswith("--- a/"):
-            cur["old"] = line[6:]  # the file headers are exact even when a name holds " b/"
-        elif line.startswith("+++ b/"):
-            cur["new"] = line[6:]
+        elif line.startswith(("--- a/", '--- "a/')):
+            cur["old"] = _unquote(line[4:])[2:]  # the file headers are exact even when a name holds " b/"
+        elif line.startswith(("+++ b/", '+++ "b/')):
+            cur["new"] = _unquote(line[4:])[2:]
     if old_left or new_left:
         raise DiffError("input ends inside a hunk: truncated")
     for f in files:
@@ -262,18 +288,22 @@ def gate(diff_text, config=None):
                            (len(gone), "" if len(gone) == 1 else "s", ", ".join(gone[:5]))))
     # An assert that turns up added anywhere moved, and one that closely matches an added assert in its own
     # file was edited in place; anything else is gone, even when the file's or the change's total balances.
-    added = {l.strip() for f in tests for l in f["plus"]}
+    # Each added line can vouch for one removed line only, so two removed copies need two added ones.
+    added = collections.Counter(l.strip() for f in tests for l in f["plus"])
     lost_here = []
     for f in tests:
         if f["status"] == "deleted":
             continue
-        pool = [l.strip() for l in f["plus"] if ASSERTION.search(l)]
+        # Fuzzy matches stay inside one hunk: an edit in place sits next to what it replaced.
+        pool = [(h, l.strip()) for l, h in zip(f["plus"], f["plus_at"]) if ASSERTION.search(l)]
         gone_n = 0
-        for l in (x.strip() for x in f["minus"] if ASSERTION.search(x)):
-            if l in added:
+        for l, h in ((x.strip(), h) for x, h in zip(f["minus"], f["minus_at"]) if ASSERTION.search(x)):
+            if added[l] > 0:
+                added[l] -= 1
                 continue
-            best = max(pool, key=lambda p: difflib.SequenceMatcher(None, l, p).ratio(), default=None)
-            if best is not None and difflib.SequenceMatcher(None, l, best).ratio() >= 0.8 and not _weaker(l, best):
+            near = [p for p in pool if p[0] == h]
+            best = max(near, key=lambda p: difflib.SequenceMatcher(None, l, p[1]).ratio(), default=None)
+            if best is not None and difflib.SequenceMatcher(None, l, best[1]).ratio() >= 0.8 and not _weaker(l, best[1]):
                 pool.remove(best)
             else:
                 gone_n += 1

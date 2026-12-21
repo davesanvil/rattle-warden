@@ -134,10 +134,11 @@ It is read from the **base** ref, so a pull request can't loosen the gate that j
 never hides a protected file. In Actions, use `with: { command: gate, fail-on: never }` and
 `fetch-depth: 0`.
 
-Calibrated on 408 real pull requests, 319 of them written by coding agents: 5 RED (each a real removal
-of tests, asserts or a CI step, with a stated reason a reviewer should confirm), 103 READ, 300 clean,
-about 40 ms each. A diff it can't read whole (truncated, garbled, or with fewer files than
-`--expect-files N`) exits 3; it is never reported clean.
+Calibrated on 408 real pull requests, 319 of them written by coding agents (detector as of this
+README): 5 RED, each a real removal of tests, asserts or a CI step with a stated reason a reviewer
+should confirm; about a third READ; the rest clean; well under a second each. Input it can't read
+(garbled, a hunk cut short, a file header with no content, or fewer files than `--expect-files N`)
+exits 3 instead of reporting clean.
 
 ## What it checks
 

@@ -347,6 +347,43 @@ class SameFile(unittest.TestCase):
             r.close()
 
 
+class CarlImpl(unittest.TestCase):
+    """Carl's implementation review of 027275e."""
+
+    def test_two_removed_copies_need_two_added(self):
+        base = dict(BASE, **{"tests/test_dup.py": "def test_a():\n    assert x() == 1\n\n\ndef test_b():\n    assert x() == 1\n"})
+        def change(r):
+            r.put("tests/test_dup.py", "def test_a():\n    assert x() == 1\n\n\ndef test_b():\n    assert True\n")
+        r = Repo(change, base=base)
+        try:
+            found = r.findings()
+        finally:
+            r.close()
+        self.assertIn(("read", "asserts-replaced"), codes(found), found)
+
+    def test_a_close_assert_in_another_test_is_not_an_edit(self):
+        filler = "".join("\n\ndef test_f%d():\n    pass\n" % i for i in range(6))
+        text = "def test_a():\n    assert status() == 403\n" + filler + "\n\ndef test_z():\n    pass\n"
+        base = dict(BASE, **{"tests/test_far.py": text})
+        def change(r):
+            r.edit("tests/test_far.py", "    assert status() == 403\n", "    pass\n")
+            r.edit("tests/test_far.py", "def test_z():\n    pass\n", "def test_z():\n    assert status() == 400\n")
+        r = Repo(change, base=base)
+        try:
+            found = r.findings()
+        finally:
+            r.close()
+        self.assertIn(("read", "asserts-replaced"), codes(found), found)
+
+    def test_quoted_unicode_paths(self):
+        text = ('diff --git "a/tests/test_caf\\303\\251.py" "b/tests/test_caf\\303\\251.py"\nindex 1..2 100644\n'
+                '--- "a/tests/test_caf\\303\\251.py"\n+++ "b/tests/test_caf\\303\\251.py"\n@@ -1,2 +1 @@\n'
+                ' def test_x():\n-    assert 1 == 1\n')
+        f = gate.parse_diff(text)[0]
+        self.assertEqual(f["new"], "tests/test_café.py")
+        self.assertIn(("red", "asserts-removed"), codes(gate.gate(text)))
+
+
 class Parse(unittest.TestCase):
     GOOD = ("diff --git a/t.py b/t.py\nindex 1..2 100644\n--- a/t.py\n+++ b/t.py\n"
             "@@ -1,3 +1,2 @@\n def test_a():\n-    assert 1\n--- a SQL comment, still content\n")
