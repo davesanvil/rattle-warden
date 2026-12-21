@@ -117,6 +117,7 @@ def _untab(path):
 
 
 EMPTY_BLOB = "e69de29"  # git's id for an empty file, shortened as in `index` lines
+FUZZY_POOL = 50  # most added asserts one run of changes may hold before edits in place stop being matched by similarity
 
 
 def parse_diff(text):
@@ -352,9 +353,11 @@ def gate(diff_text, config=None):
     # One inventory of added lines: each can vouch for one removed line only, exactly (anywhere: a move) or
     # closely (same file and same run of changes: an edit in place), never both.
     stock = [[f["new"], b, l.strip(), False] for f in tests for l, b in zip(f["plus"], f["plus_at"]) if l.strip()]
-    by_text = collections.defaultdict(list)
+    by_text, by_run = collections.defaultdict(list), collections.defaultdict(list)
     for item in stock:
         by_text[item[2]].append(item)
+        if ASSERTION.search(item[2]):
+            by_run[(item[0], item[1])].append(item)
     lost_here = []
     for f in tests:
         if f["status"] == "deleted":
@@ -365,9 +368,18 @@ def gate(diff_text, config=None):
             if exact:
                 exact[3] = True
                 continue
-            near = [i for i in stock if not i[3] and i[0] == f["new"] and i[1] == b and ASSERTION.search(i[2])]
-            best = max(near, key=lambda i: difflib.SequenceMatcher(None, l, i[2]).ratio(), default=None)
-            if best is not None and difflib.SequenceMatcher(None, l, best[2]).ratio() >= 0.8 and not _weaker(l, best[2]):
+            near = [i for i in by_run[(f["new"], b)] if not i[3]]
+            # Fuzzy matching is quadratic in a run's size. Past FUZZY_POOL candidates a removed assert counts as gone
+            # (READ when the totals balance), so a huge run is slow for nobody and passes nothing unseen.
+            best, top = None, 0.8
+            for i in near if len(near) <= FUZZY_POOL else ():
+                sm = difflib.SequenceMatcher(None, l, i[2])
+                if sm.real_quick_ratio() < top or sm.quick_ratio() < top:
+                    continue  # its upper bound can't beat the best so far, nor reach 0.8
+                r = sm.ratio()
+                if r > top or best is None and r >= top:
+                    best, top = i, r
+            if best is not None and not _weaker(l, best[2]):
                 best[3] = True
             else:
                 gone_n += 1

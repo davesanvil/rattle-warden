@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -631,6 +632,17 @@ class RefsAndSize(unittest.TestCase):
             self.assertEqual(gate.load_config_at(r.root, "main")["protected"], ["rules/*"])
         finally:
             r.close()
+
+    def test_a_huge_hunk_is_fast_and_not_silently_matched(self):
+        n = 1200
+        lines = ["diff --git a/tests/test_big.py b/tests/test_big.py", "index 1111111..2222222 100644",
+                 "--- a/tests/test_big.py", "+++ b/tests/test_big.py", "@@ -1,%d +1,%d @@" % (n + 1, n + 1), " def test_big():"]
+        lines += ["-    assert compute_value_%d(x) == %d" % (i, i) for i in range(n)]
+        lines += ["+    assert compute_value_%d(y) == %d" % (i, i) for i in range(n)]
+        t = time.monotonic()
+        found = gate.gate("\n".join(lines) + "\n")
+        self.assertLess(time.monotonic() - t, 5)
+        self.assertIn(("read", "asserts-replaced"), codes(found), found)
 
 
 if __name__ == "__main__":
