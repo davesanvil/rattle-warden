@@ -1,6 +1,6 @@
 # Copyright 2026 rattle-warden contributors
 # SPDX-License-Identifier: Apache-2.0
-"""contrib/warden-shadow.py without the network: policy refusal, digest bounds, ack, path cleaning, the lock."""
+"""contrib/warden-shadow.py without the network: policy refusal, frozen and bounded digests, ack, cleaning, lock."""
 
 import contextlib
 import fcntl
@@ -30,7 +30,6 @@ class Shadow(unittest.TestCase):
         digest = hashlib.sha256(open(os.path.join(t, "configs", "app.json"), "rb").read()).hexdigest()
         with open(os.path.join(t, "SHA256SUMS"), "w") as f:
             f.write("%s  configs/app.json\n" % digest)
-        self.rev = subprocess.run(["git", "-C", HERE, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         self.quiet = shadow.quiet
         shadow.quiet = lambda: False
 
@@ -38,12 +37,11 @@ class Shadow(unittest.TestCase):
         shadow.quiet = self.quiet
         self.tmp.cleanup()
 
-    def call(self, *args, rev=None):
+    def call(self, *args, rev="0" * 40):
         t = self.tmp.name
-        argv = ["warden-shadow", "--warden", HERE, "--warden-rev", rev or self.rev, "--configs", os.path.join(t, "configs"),
+        argv = ["warden-shadow", "--warden", HERE, "--warden-rev", rev, "--configs", os.path.join(t, "configs"),
                 "--manifest", os.path.join(t, "SHA256SUMS"), "--state-dir", os.path.join(t, "state"),
-                "--cache", os.path.join(t, "cache"), "--owner", "example", "--repos", "app",
-                "--since", "2026-01-01T00:00:00Z", *args]
+                "--cache", os.path.join(t, "cache"), "--owner", "example", "--repos", "app", *args]
         out, old = io.StringIO(), sys.argv
         sys.argv = argv
         try:
@@ -53,40 +51,57 @@ class Shadow(unittest.TestCase):
             sys.argv = old
         return code, out.getvalue()
 
+    def state(self, data=None):
+        path = os.path.join(self.tmp.name, "state", "state.json")
+        if data is not None:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            json.dump(data, open(path, "w"))
+        return json.load(open(path))
+
     def test_a_wrong_warden_commit_judges_nothing_and_says_so(self):
-        code, out = self.call("run", rev="0" * 40)
+        code, out = self.call("run")
         self.assertEqual(code, 2)
         self.assertIn("ERROR policy-mismatch", out)
-        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "state", "cursor.json")))
+        self.assertEqual(self.state()["seen"], {})
 
-    def test_a_config_that_drifted_from_the_manifest_judges_nothing(self):
+    def test_a_config_that_drifted_from_the_manifest_is_refused(self):
         with open(os.path.join(self.tmp.name, "configs", "app.json"), "a") as f:
             f.write(" ")
-        self.assertEqual(self.call("run")[0], 2)
+        class A:
+            manifest, configs, repos, warden, warden_rev = (os.path.join(self.tmp.name, "SHA256SUMS"),
+                                                            os.path.join(self.tmp.name, "configs"), ["app"], HERE, "x")
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            shadow.policy(A)
 
-    def test_digest_is_bounded_and_ack_drops_exactly_it(self):
-        state = os.path.join(self.tmp.name, "state")
-        os.makedirs(state)
-        entries = [{"line": "READ app#%d abc1234 ci-changed .github/workflows/x%d.yml" % (i, i), "at": "t"} for i in range(55)]
-        shadow.save(os.path.join(state, "pending.json"), {"entries": entries, "digest": None})
-        code, out = self.call("show")
-        first = out.splitlines()[0]
-        self.assertIn("40 items; 15 more next time", first)
-        did = first.split()[3].rstrip(":")
+    def test_a_digest_is_bounded_frozen_and_acked_exactly(self):
+        lines = ["READ app#%d abc1234 ci-changed .github/workflows/x%d.yml" % (i, i) for i in range(55)]
+        self.state({"queue": lines})
+        out = self.call("show")[1]
+        self.assertLessEqual(len(out.splitlines()), shadow.DIGEST_LINES)
+        self.assertLessEqual(len(out.rstrip("\n")), shadow.DIGEST_CHARS)
+        did = out.split()[3].rstrip(":")
+        # New findings queue behind the outstanding digest; it prints again unchanged.
+        data = self.state()
+        data["queue"].append("RED app#99 abc1234 tests-removed tests/test_x.py")
+        self.state(data)
+        self.assertEqual(self.call("show")[1], out)
         self.assertEqual(self.call("ack", "not-it", "m1")[0], 1)
         self.assertEqual(self.call("ack", did, "m1")[0], 0)
-        left = json.load(open(os.path.join(state, "pending.json")))["entries"]
-        self.assertEqual([e["line"] for e in left], [e["line"] for e in entries[40:]])
+        n = len(out.splitlines()) - 1
+        self.assertEqual(self.state()["queue"], (lines + ["RED app#99 abc1234 tests-removed tests/test_x.py"])[n:])
 
-    def test_paths_lose_control_characters(self):
-        self.assertEqual(shadow.clean("tests/a\nRED fake\x1b[31m.py"), "tests/a?RED fake?[31m.py")
+    def test_text_from_the_change_loses_control_and_separator_characters(self):
+        self.assertEqual(shadow.clean("tests/a\nRED\u2028fake\x1b[31m\u202e.py"), "tests/a?RED?fake?[31m?.py")
 
-    def test_a_second_run_while_one_holds_the_lock_exits_quietly(self):
-        state = os.path.join(self.tmp.name, "state")
-        os.makedirs(state)
-        with open(os.path.join(state, "lock"), "w") as held:
+    def test_a_held_lock_is_reported_as_busy(self):
+        os.makedirs(os.path.join(self.tmp.name, "state"))
+        with open(os.path.join(self.tmp.name, "state", "lock"), "w") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
-            self.assertEqual(self.call("run"), (0, ""))
+            self.assertEqual(self.call("ack", "x", "y"), (shadow.BUSY, ""))
+
+    def test_an_unseeded_repository_is_reported_not_scanned_from_the_start(self):
+        st = shadow.State(type("A", (), {"state_dir": os.path.join(self.tmp.name, "state")}))
+        self.assertEqual(st.data["watermark"], {})
 
 
 if __name__ == "__main__":

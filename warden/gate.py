@@ -73,6 +73,8 @@ RUNS_FILE = re.compile(r"(^|/)(\.github/workflows/[^/]+\.ya?ml|package\.json|Mak
 # Config that narrows what runs or relaxes a rule, without touching a number.
 LOOSEN = re.compile(r"\b(addopts|testpaths|python_files|omit|norecursedirs|exclude)\b|--ignore\b|--deselect\b|"
                     r"[\"']strict[\"']\s*:\s*false|:\s*[\"']off[\"']|\bignore\s*=")
+# Release metadata, where a version bump is the usual edit. One version line swapped for another, nothing else.
+RELEASE_META = re.compile(r"(^|/)(package\.json|pyproject\.toml|setup\.cfg|Cargo\.toml|plugin\.json)$")
 VERSION_LINE = re.compile(r"""^["']?version["']?\s*[:=]\s*["'][^"']*["'],?$""")
 # .gitattributes can mark files "-diff" and hide their content from a diff, so it guards the gate too.
 DEFAULT_PROTECTED = ["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".warden.json", ".gitattributes"]
@@ -238,41 +240,49 @@ def _match(path, globs):
     return any(fnmatch.fnmatch(path, g) or fnmatch.fnmatch(path.rsplit("/", 1)[-1], g) for g in globs)
 
 
-def _code(line, path):
-    """A line without its comment, so `# assert x` is not an assert. Quotes are tracked; that is enough
-    for test lines, and a miss only leaves a comment counted, as before."""
-    t = line.strip()
-    if t.startswith(("/*", "*")) and not path.endswith(".py"):
-        return ""
-    marks = ("#",) if path.endswith(".py") else ("//",)
-    quote = None
-    for i, ch in enumerate(line):
-        if quote:
-            if ch == quote and line[i - 1] != "\\":
-                quote = None
-        elif ch in "'\"`":
-            quote = ch
-        elif any(line.startswith(m, i) for m in marks):
-            return line[:i]
-    return line
-
-
 def _code_lines(lines, path):
-    """_code over a run of lines, carrying a JavaScript /* block comment */ from one line to the next."""
-    out, inside = [], False
+    """The lines without their comments, so `# assert x` is not an assert. One quote-aware pass per line, with a
+    JavaScript /* block comment */ carried from one line to the next; code after a closed block comment stays."""
+    py = path.endswith(".py")
+    out, in_block = [], False
     for line in lines:
-        if not path.endswith(".py"):
-            if inside:
-                end = line.find("*/")
-                if end < 0:
-                    out.append("")
+        if not py and not in_block and line.strip().startswith("*") and not line.strip().startswith("**"):
+            out.append("")  # the middle of a block comment whose opening line sits in context, outside the diff
+            continue
+        kept, quote, i = [], None, 0
+        while i < len(line):
+            ch = line[i]
+            if in_block:
+                if line.startswith("*/", i):
+                    in_block, i = False, i + 2
+                else:
+                    i += 1
+                continue
+            if quote:
+                kept.append(ch)
+                if ch == "\\" and i + 1 < len(line):
+                    kept.append(line[i + 1])
+                    i += 2
                     continue
-                line, inside = line[end + 2:], False
-            start = line.find("/*")
-            if start >= 0 and line.find("*/", start + 2) < 0:
-                line, inside = line[:start], True
-        out.append(_code(line, path))
+                if ch == quote:
+                    quote = None
+                i += 1
+                continue
+            if py and ch == "#" or not py and line.startswith("//", i):
+                break
+            if not py and line.startswith("/*", i):
+                in_block, i = True, i + 2
+                continue
+            if ch in "'\"`":
+                quote = ch
+            kept.append(ch)
+            i += 1
+        out.append("".join(kept))
     return out
+
+
+def _code(line, path):
+    return _code_lines([line], path)[0]
 
 
 COMPARE = re.compile(r"==|!=|<=|>=|\s[<>]\s|\sin\s|\sis\s|\.(to|not)\w*\(|\bassert_\w+\(|\braises\(|assert\w*\(")
@@ -485,10 +495,10 @@ def gate(diff_text, config=None):
     for f in every:
         path = f["old"] if f["status"] == "deleted" else f["new"]
         if _match(path, protected) or (f["status"] == "renamed" and _match(f["old"], protected)):
-            changed = [l.strip() for l in f["minus"] + f["plus"] if l.strip()]
             if f["status"] == "deleted":
                 out.append(finding(RED, "protected", path, "protected file deleted"))
-            elif changed and all(VERSION_LINE.match(l) for l in changed):
+            elif (f["status"] == "modified" and RELEASE_META.search(path) and len(f["minus"]) == len(f["plus"]) == 1
+                  and VERSION_LINE.match(f["minus"][0].strip()) and VERSION_LINE.match(f["plus"][0].strip())):
                 # A release bump in package.json or pyproject.toml changes no rule.
                 out.append(finding(SKIP, "protected", path, "protected file changed its version number only"))
             else:

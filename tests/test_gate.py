@@ -459,6 +459,32 @@ class CarlImpl(unittest.TestCase):
             bump.close()
             swap.close()
 
+    def test_comment_markers_inside_strings_are_code(self):
+        lines = ['const glob = "assets/*";', 'it.skip("later", () => {});', 'x(); /* note */ it.only("y");', '# not js']
+        got = gate._code_lines(lines, "web/a.test.js")
+        self.assertIn("it.skip", got[1])
+        self.assertIn("it.only", got[2])
+        self.assertEqual(gate._code_lines(['s = "#x"  # real comment'], "t.py"), ['s = "#x"  '])
+
+    def test_version_skip_is_only_for_a_release_bump(self):
+        base = dict(BASE, **{".warden.json": json.dumps({"protected": ["rules/*.py", "package.json"]}),
+                             "rules/check.py": 'version = "1"\nLIMIT = 3\n',
+                             "package.json": '{\n  "version": "1.0.0",\n  "scripts": {"test": "node --test"}\n}\n'})
+        cases = {
+            "removed version line": (lambda r: r.edit("rules/check.py", 'version = "1"\n', ""), ("read", "protected")),
+            "renamed away": (lambda r: (_git(r.root, "mv", "rules/check.py", "rules/check_old.py"),
+                                        r.edit("rules/check_old.py", '"1"', '"2"')), ("read", "protected")),
+            "source file bump": (lambda r: r.edit("rules/check.py", '"1"', '"2"'), ("read", "protected")),
+            "release bump": (lambda r: r.edit("package.json", '"1.0.0"', '"1.0.1"'), ("skip", "protected")),
+        }
+        for name, (change, want) in cases.items():
+            with self.subTest(name):
+                r = Repo(change, base=base)
+                try:
+                    self.assertIn(want, codes(r.findings()), r.findings())
+                finally:
+                    r.close()
+
     def test_quoted_unicode_paths(self):
         text = ('diff --git "a/tests/test_caf\\303\\251.py" "b/tests/test_caf\\303\\251.py"\nindex 1..2 100644\n'
                 '--- "a/tests/test_caf\\303\\251.py"\n+++ "b/tests/test_caf\\303\\251.py"\n@@ -1,2 +1 @@\n'
