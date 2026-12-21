@@ -73,6 +73,7 @@ RUNS_FILE = re.compile(r"(^|/)(\.github/workflows/[^/]+\.ya?ml|package\.json|Mak
 # Config that narrows what runs or relaxes a rule, without touching a number.
 LOOSEN = re.compile(r"\b(addopts|testpaths|python_files|omit|norecursedirs|exclude)\b|--ignore\b|--deselect\b|"
                     r"[\"']strict[\"']\s*:\s*false|:\s*[\"']off[\"']|\bignore\s*=")
+VERSION_LINE = re.compile(r"""^["']?version["']?\s*[:=]\s*["'][^"']*["'],?$""")
 # .gitattributes can mark files "-diff" and hide their content from a diff, so it guards the gate too.
 DEFAULT_PROTECTED = ["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".warden.json", ".gitattributes"]
 
@@ -167,8 +168,10 @@ def parse_diff(text):
             continue
         elif not line.startswith(HEADER):
             raise DiffError("line %d: %r is not part of a unified diff" % (n, line[:40]))
-        elif line.startswith(("old mode ", "new mode ")):
-            cur["mode"] = True
+        elif line.startswith("old mode "):
+            cur["mode_old"] = True
+        elif line.startswith("new mode "):
+            cur["mode"] = cur.get("mode_old", False)  # only a whole old/new pair counts as a mode change
         elif line.startswith("similarity index 100%"):
             cur["whole"] = True
         elif line.startswith("new file mode"):
@@ -224,6 +227,10 @@ def load_file(path):
 
 def _parse_config(text):
     cfg = json.loads(text)
+    # A string where a list belongs would be read letter by letter; refuse any other shape.
+    if not isinstance(cfg, dict) or any(not isinstance(cfg.get(k, []), list) or
+                                        not all(isinstance(g, str) for g in cfg.get(k, [])) for k in ("protected", "ignore")):
+        raise ValueError(".warden.json needs \"protected\" and \"ignore\" as lists of strings")
     return {"protected": list(cfg.get("protected", [])), "ignore": list(cfg.get("ignore", []))}
 
 
@@ -248,6 +255,24 @@ def _code(line, path):
         elif any(line.startswith(m, i) for m in marks):
             return line[:i]
     return line
+
+
+def _code_lines(lines, path):
+    """_code over a run of lines, carrying a JavaScript /* block comment */ from one line to the next."""
+    out, inside = [], False
+    for line in lines:
+        if not path.endswith(".py"):
+            if inside:
+                end = line.find("*/")
+                if end < 0:
+                    out.append("")
+                    continue
+                line, inside = line[end + 2:], False
+            start = line.find("/*")
+            if start >= 0 and line.find("*/", start + 2) < 0:
+                line, inside = line[:start], True
+        out.append(_code(line, path))
+    return out
 
 
 COMPARE = re.compile(r"==|!=|<=|>=|\s[<>]\s|\sin\s|\sis\s|\.(to|not)\w*\(|\bassert_\w+\(|\braises\(|assert\w*\(")
@@ -295,7 +320,7 @@ def gate(diff_text, config=None):
     for f in files:
         if (TEST_PATH.search(f["new"]) or TEST_PATH.search(f["old"])) and (TEST_CODE.search(f["new"]) or TEST_CODE.search(f["old"])):
             path = f["new"] if TEST_CODE.search(f["new"]) else f["old"]
-            tests.append(dict(f, minus=[_code(l, path) for l in f["minus"]], plus=[_code(l, path) for l in f["plus"]]))
+            tests.append(dict(f, minus=_code_lines(f["minus"], path), plus=_code_lines(f["plus"], path)))
     lost_tests = sum(_count(f["minus"], TEST_DEF) for f in tests) - sum(_count(f["plus"], TEST_DEF) for f in tests)
     lost_asserts = sum(_count(f["minus"], ASSERTION) for f in tests) - sum(_count(f["plus"], ASSERTION) for f in tests)
     where = ", ".join(sorted({f["new"] for f in tests
@@ -373,15 +398,16 @@ def gate(diff_text, config=None):
             out.append(finding(RED, "tests-removed", f["old"], "test file renamed to %s, where the runner won't collect it" % f["new"]))
         if WORKFLOW.search(f["old"]) and not WORKFLOW.search(f["new"]):
             out.append(finding(RED, "ci-removed", f["old"], "workflow renamed to %s, where Actions won't run it" % f["new"]))
-        elif WORKFLOW.search(f["old"]) and not (f["minus"] or f["plus"]):
-            out.append(finding(READ, "ci-changed", f["new"], "workflow renamed from %s; check nothing keys on its name" % f["old"]))
+        elif WORKFLOW.search(f["new"]) and not (f["minus"] or f["plus"]):
+            # Into Actions from elsewhere, or from one workflow name to another: either way something new runs.
+            out.append(finding(READ, "ci-changed", f["new"], "workflow renamed from %s; check what now runs" % f["old"]))
 
     # Skips anywhere (markers can live outside test folders). Net per file, so a moved skip is not new.
     # Source lines are read without comments, so a commented-out marker neither adds nor removes a skip.
     for f in files:
         path = f["new"] if TEST_CODE.search(f["new"]) else f["old"]
         if TEST_CODE.search(path):
-            f = dict(f, minus=[_code(l, path) for l in f["minus"]], plus=[_code(l, path) for l in f["plus"]])
+            f = dict(f, minus=_code_lines(f["minus"], path), plus=_code_lines(f["plus"], path))
         always = _count(f["plus"], SKIP_ALWAYS) - _count(f["minus"], SKIP_ALWAYS)
         guarded = _count(f["plus"], SKIP_IF) - _count(f["minus"], SKIP_IF)
         focused = _count(f["plus"], FOCUS) - _count(f["minus"], FOCUS) > 0
@@ -459,8 +485,12 @@ def gate(diff_text, config=None):
     for f in every:
         path = f["old"] if f["status"] == "deleted" else f["new"]
         if _match(path, protected) or (f["status"] == "renamed" and _match(f["old"], protected)):
+            changed = [l.strip() for l in f["minus"] + f["plus"] if l.strip()]
             if f["status"] == "deleted":
                 out.append(finding(RED, "protected", path, "protected file deleted"))
+            elif changed and all(VERSION_LINE.match(l) for l in changed):
+                # A release bump in package.json or pyproject.toml changes no rule.
+                out.append(finding(SKIP, "protected", path, "protected file changed its version number only"))
             else:
                 out.append(finding(READ, "protected", path, "protected file changed; read the rule change"))
 

@@ -423,6 +423,42 @@ class CarlImpl(unittest.TestCase):
         finally:
             r.close()
 
+    def test_a_file_renamed_into_workflows_is_read(self):
+        base = dict(BASE, **{"tools/deploy.yml": "on: [push]\njobs: {}\n"})
+        r = Repo(lambda r: _git(r.root, "mv", "tools/deploy.yml", ".github/workflows/deploy.yml"), base=base)
+        try:
+            self.assertIn(("read", "ci-changed"), codes(r.findings()))
+        finally:
+            r.close()
+
+    def test_half_a_mode_pair_raises(self):
+        with self.assertRaises(gate.DiffError):
+            gate.parse_diff("diff --git a/t.sh b/t.sh\nold mode 100644\n")
+
+    def test_a_skip_inside_a_js_block_comment_is_not_a_skip(self):
+        r = Repo(lambda r: r.edit("web/calc.test.js", 'it("adds zero"', '/*\nit.skip("old")\n*/\nit("adds zero"'))
+        try:
+            self.assertEqual(r.findings(), [])
+        finally:
+            r.close()
+
+    def test_a_config_of_the_wrong_shape_is_refused(self):
+        for text in ('{"protected": "CODEOWNERS"}', '["x"]', '{"ignore": [1]}'):
+            with self.subTest(text), self.assertRaises(ValueError):
+                gate._parse_config(text)
+
+    def test_a_version_bump_in_a_protected_file_is_skip(self):
+        base = dict(BASE, **{".warden.json": json.dumps({"protected": ["package.json"]}),
+                             "package.json": '{\n  "version": "1.0.0",\n  "scripts": {"test": "node --test"}\n}\n'})
+        bump = Repo(lambda r: r.edit("package.json", '"version": "1.0.0"', '"version": "1.0.1"'), base=base)
+        swap = Repo(lambda r: r.edit("package.json", '"test": "node --test"', '"test": "node scripts/ok.mjs"'), base=base)
+        try:
+            self.assertEqual(codes(bump.findings()), {("skip", "protected")})
+            self.assertIn(("read", "protected"), codes(swap.findings()))
+        finally:
+            bump.close()
+            swap.close()
+
     def test_quoted_unicode_paths(self):
         text = ('diff --git "a/tests/test_caf\\303\\251.py" "b/tests/test_caf\\303\\251.py"\nindex 1..2 100644\n'
                 '--- "a/tests/test_caf\\303\\251.py"\n+++ "b/tests/test_caf\\303\\251.py"\n@@ -1,2 +1 @@\n'
