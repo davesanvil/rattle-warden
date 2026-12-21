@@ -370,6 +370,19 @@ class Mutations(unittest.TestCase):
             f.write('\nfilegroup(name = "d", srcs = [], visibility = OPTS.get("visibility"))\n')
         self.assertFalse([f for f in self.run_review() if f["level"] == "red"])
 
+    def test_5008311915_changing_what_a_read_returns_is_red(self):
+        for change in ('OPTS.get("axioms").append("//specs:extra")', 'OPTS["axioms"].append("//specs:extra")'):
+            with self.subTest(change):
+                self.setUp()
+                self.edit("BUILD.bazel", 'load(', 'OPTS = {"axioms": []}\n\nload(')
+                self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    **OPTS,')
+                shutil.copy(os.path.join(self.head, "BUILD.bazel"), os.path.join(self.base, "BUILD.bazel"))
+                with open(os.path.join(self.head, "BUILD.bazel"), "a", encoding="utf-8") as f:
+                    f.write("\n%s\n" % change)
+                self.assertFinding("red", "computed")
+                self.tearDown()
+        self.setUp()
+
     def test_other_load_change_is_read(self):
         self.edit("BUILD.bazel", 'load(', 'load("//tools:extra.bzl", "helper")\nload(')
         self.assertFinding("read", "load")

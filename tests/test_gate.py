@@ -1097,6 +1097,16 @@ class SecurityRecheck(unittest.TestCase):
         finally:
             r.close()
 
+    def test_5008311905_a_closed_but_misread_file_keeps_the_diff_reading(self):
+        base = JS.replace('it("adds zero"', 'if (ok) /`/.test(s);\nit("adds zero"').replace(
+            "  expect(add(0, 0)).toBe(0);\n});\n", "  expect(add(0, 0)).toBe(0);\n  expect(add(1, 0)).toBe(1);\n});\nif (ok) /`/.test(s);\n")
+        r = Repo(lambda r: r._write({"web/calc.test.js": base.replace("  expect(add(1, 0)).toBe(1);\n", "")}),
+                 base=dict(BASE, **{"web/calc.test.js": base}))
+        try:
+            self.assertIn(("red", "asserts-removed"), codes(r.findings(whole=True)))
+        finally:
+            r.close()
+
     def test_n1_docstrings_and_strings_stay_clean(self):
         for name, change in {
             "docstring added": lambda r: r.edit("tests/test_calc.py", "def test_add():\n", 'def test_add():\n    """Adds."""\n'),

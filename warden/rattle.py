@@ -461,6 +461,13 @@ def _parse_build(text, path):
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) \
                 and node.func.attr not in READ_ONLY:
             changed.add(node.func.value.id)  # K.update(...), K.setdefault(...), L.append(...); not K.get(...)
+        if isinstance(node, (ast.Attribute, ast.Subscript)):
+            # What a read returns can be changed in place: `K.get("axioms").append(...)`, `K.items()[0]...`.
+            inner = node.value
+            while isinstance(inner, (ast.Call, ast.Attribute, ast.Subscript)):
+                inner = inner.func if isinstance(inner, ast.Call) else inner.value
+                if isinstance(inner, ast.Name) and inner is not node.value:
+                    changed.add(inner.id)
         elif isinstance(node, (ast.For, ast.comprehension, ast.With, ast.NamedExpr)):
             for n in ast.walk(node.target if not isinstance(node, ast.With) else ast.Tuple(
                     [i.optional_vars for i in node.items if i.optional_vars], ast.Load())):
