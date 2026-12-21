@@ -71,7 +71,7 @@ class Shadow(unittest.TestCase):
             manifest, configs, repos, warden, warden_rev = (os.path.join(self.tmp.name, "SHA256SUMS"),
                                                             os.path.join(self.tmp.name, "configs"), ["app"], HERE, "x")
         with self.assertRaisesRegex(RuntimeError, "does not match"):
-            shadow.policy(A)
+            shadow.policy(A, shadow.Clock(30))
 
     def test_a_digest_is_bounded_frozen_and_acked_exactly(self):
         lines = ["READ app#%d abc1234 ci-changed .github/workflows/x%d.yml" % (i, i) for i in range(55)]
@@ -99,9 +99,96 @@ class Shadow(unittest.TestCase):
             fcntl.flock(held, fcntl.LOCK_EX)
             self.assertEqual(self.call("ack", "x", "y"), (shadow.BUSY, ""))
 
-    def test_an_unseeded_repository_is_reported_not_scanned_from_the_start(self):
-        st = shadow.State(type("A", (), {"state_dir": os.path.join(self.tmp.name, "state")}))
-        self.assertEqual(st.data["watermark"], {})
+
+class Run(unittest.TestCase):
+    """cmd_run with GitHub, git and warden replaced: discovery, retries and the watermark."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved = {k: getattr(shadow, k) for k in ("quiet", "policy", "mirror_for", "search_page", "detail", "judge")}
+        shadow.quiet = lambda: False
+        shadow.policy = lambda a, clock: "p" * 64
+        shadow.mirror_for = lambda a, repo, clock: "/nonexistent"
+        self.searches, self.details = [], []
+        self.items = []
+        self.limit = None
+
+        def search_page(a, repo, since, page, clock):
+            self.searches.append(page)
+            if self.items is None:
+                raise RuntimeError("search down")
+            return self.items[(page - 1) * 100:page * 100], len(self.items), False
+
+        def detail(a, repo, n, clock):
+            self.details.append(n)
+            if self.limit is not None and len(self.details) > self.limit:
+                raise TimeoutError("budget")
+            if n in self.broken:
+                raise RuntimeError("detail down")
+            return {"number": n, "head": {"sha": "h%040d" % n}, "base": {"sha": "b" * 40}, "changed_files": 1}
+
+        self.broken = set()
+        shadow.search_page = search_page
+        shadow.detail = detail
+        shadow.judge = lambda a, repo, mirror, pr, clock: [{"level": "red", "code": "tests-removed", "path": "t.py"}]
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(shadow, k, v)
+        self.tmp.cleanup()
+
+    def args(self):
+        a = type("A", (), {})()
+        a.state_dir, a.cache, a.repos, a.budget = os.path.join(self.tmp.name, "s"), self.tmp.name, ["app"], 240
+        os.makedirs(a.state_dir, exist_ok=True)
+        return a
+
+    def run_once(self, seeded=True):
+        a = self.args()
+        st = shadow.State(a)
+        if seeded:
+            st.data["watermark"].setdefault("app", "2026-12-01T00:00:00Z")
+        st.save()
+        with contextlib.redirect_stdout(io.StringIO()):
+            shadow.cmd_run(a)
+        return shadow.State(a).data
+
+    def test_an_unseeded_repository_is_refused_without_searching(self):
+        data = self.run_once(seeded=False)
+        self.assertEqual(self.searches, [])
+        self.assertTrue(any(l.startswith("ERROR not-seeded app") for l in data["queue"]), data["queue"])
+
+    def test_101_ties_at_a_page_edge_all_get_judged_across_runs(self):
+        self.items = [(n, "2026-12-21T10:00:00Z") for n in range(1, 102)]
+        self.limit = 100  # the first run runs out of time after 100
+        self.run_once()
+        self.limit, self.details = None, []
+        data = self.run_once()
+        self.assertEqual(self.details, [101])
+        self.assertEqual(len(data["seen"]), 101)
+
+    def test_a_due_retry_runs_even_when_search_is_down(self):
+        self.items, self.broken = [(7, "2026-12-21T10:00:00Z")], {7}
+        self.run_once()
+        data = self.run_once.__self__.args()  # same state dir
+        st = shadow.State(data)
+        st.data["retry"]["app#7"]["next_at"] = "2000-01-01T00:00:00Z"
+        st.save()
+        self.items, self.broken, self.details = None, set(), []
+        data = self.run_once()
+        self.assertEqual(self.details, [7])
+        self.assertNotIn("app#7", data["retry"])
+
+    def test_a_pull_request_is_tried_once_a_run_even_when_due_and_listed(self):
+        self.items, self.broken = [(7, "2026-12-21T10:00:00Z")], {7}
+        self.run_once()
+        st = shadow.State(self.args())
+        st.data["retry"]["app#7"]["next_at"] = "2000-01-01T00:00:00Z"
+        st.data["processed"] = {}
+        st.save()
+        self.items = [(7, "2026-12-21T11:00:00Z")]
+        data = self.run_once()
+        self.assertEqual(data["retry"]["app#7"]["tries"], 2)
 
 
 if __name__ == "__main__":
