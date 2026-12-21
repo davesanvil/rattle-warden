@@ -692,6 +692,26 @@ class CodexReview(unittest.TestCase):
         found = self.found(lambda r: r.put("jest.config.json", after), **{"jest.config.json": before})
         self.assertFalse(codes(found, "red"), found)
 
+    def test_5002655274_scopes_swapping_values_is_red(self):
+        before = '{\n  "coverageThreshold": {\n    "global": {"lines": 80},\n    "./src/": {"lines": 90}\n  }\n}\n'
+        after = '{\n  "coverageThreshold": {\n    "global": {"lines": 90},\n    "./src/": {"lines": 80}\n  }\n}\n'
+        found = self.found(lambda r: r.put("jest.config.json", after), **{"jest.config.json": before})
+        self.assertTrue(any(f["level"] == "red" and "90 -> 80" in f["message"] for f in found), found)
+        # The same swap written one key per line, where the scope sits on an unchanged line above.
+        before = '{\n  "global": {\n    "lines": 80\n  },\n  "./src/": {\n    "lines": 90\n  }\n}\n'
+        after = '{\n  "global": {\n    "lines": 90\n  },\n  "./src/": {\n    "lines": 80\n  }\n}\n'
+        found = self.found(lambda r: r.put("jest.config.json", after), **{"jest.config.json": before})
+        self.assertTrue(any(f["level"] == "red" and "90 -> 80" in f["message"] for f in found), found)
+
+    def test_5002655290_checks_inside_bash_c_still_count(self):
+        flow = ("on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest && ruff check .\n")
+        found = self.found(lambda r: r.edit(".github/workflows/t.yml", "run: pytest && ruff check .",
+                                            'run: bash -c "pytest && ruff check ."'), **{".github/workflows/t.yml": flow})
+        self.assertNotIn(("red", "ci-check-removed"), codes(found), found)
+        found = self.found(lambda r: r.edit(".github/workflows/t.yml", "run: pytest && ruff check .", 'run: bash -c "pytest"'),
+                           **{".github/workflows/t.yml": flow})
+        self.assertIn(("red", "ci-check-removed"), codes(found), found)
+
     def test_5000741372_each_scoped_threshold_counts(self):
         cov = '{\n  "coverageThreshold": {\n    "global": {\n      "lines": 90\n    },\n    "./src/": {\n      "lines": 80\n    }\n  }\n}\n'
         found = self.found(lambda r: (r.edit("jest.config.json", '"lines": 90', '"lines": 60'),

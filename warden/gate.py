@@ -471,18 +471,66 @@ def _commands(line):
     return parts + [cur]
 
 
+# `bash -c "pytest && ruff check ."` runs the quoted string as its own command line.
+SHELL_C = re.compile(r"""\b(?:ba|z|da)?sh\s+-\w*c\w*\s+(["'])((?:\\.|(?!\1).)*)\1""")
+
+
 def _checks(lines):
     """Check commands, counted per shell command: `pytest && ruff check .` is two, `pip install pytest ruff` one."""
-    return sum(1 for l in lines for part in _commands(l) if CHECK_CMD.search(part) and not SAYS.match(part))
+    n = 0
+    for l in lines:
+        for part in _commands(l):
+            inner = SHELL_C.search(part)
+            if inner:
+                n += _checks([inner.group(2).replace('\\"', '"') if inner.group(1) == '"' else inner.group(2)])
+            elif CHECK_CMD.search(part) and not SAYS.match(part):
+                n += 1
+    return n
 
 
-def _thresholds(lines):
+# What a threshold belongs to: `"./src/": {`, `global:`, `[tool.coverage.report]`. Read through context lines.
+SCOPE = re.compile(r"""^\s*\[([^\]]+)\]\s*$|["']?([\w./*@-]+)["']?\s*[:=]\s*[{\[]|^\s*["']?([\w./*@-]+)["']?\s*:\s*$""")
+
+
+def _scopes(f, tag):
+    """For each changed line on one side, the nearest scope opened above it in its hunk (None if not shown)."""
+    out = []
+    for hunk in f["seq"]:
+        scope = None
+        for t, body in hunk:
+            if t not in (" ", tag):
+                continue
+            m = SCOPE.search(body)
+            if t == tag:
+                out.append(next(g for g in m.groups() if g) if m else scope)
+            if m:
+                scope = next(g for g in m.groups() if g)
+    return out
+
+
+def _thresholds(lines, scopes=None):
+    """Thresholds on these lines, by (name, lower_is_weaker): a list of (scope, value) in the order they appear."""
     out = collections.defaultdict(list)
-    for line in lines:
+    for i, line in enumerate(lines):
+        scope = scopes[i] if scopes and i < len(scopes) else None
         for pat, lower_is_weaker in THRESHOLDS:
             for m in pat.finditer(line):
-                out[(m.group(1).lower().lstrip("-").replace("_", "-"), lower_is_weaker)].append(float(m.group(2)))
+                out[(m.group(1).lower().lstrip("-").replace("_", "-"), lower_is_weaker)].append((scope, float(m.group(2))))
     return out
+
+
+def _pair(was, now):
+    """Pair old and new occurrences of one threshold: same scope first, the rest in order. Returns the pairs and
+    the old values left over (removed)."""
+    was, now, pairs = list(was), list(now), []
+    for b in list(was):
+        a = next((x for x in now if b[0] is not None and x[0] == b[0]), None)
+        if a:
+            pairs.append((b[1], a[1]))
+            was.remove(b)
+            now.remove(a)
+    pairs += [(b[1], a[1]) for b, a in zip(was, now)]
+    return pairs, [b[1] for b in was[len(now):]]
 
 
 def gate(diff_text, config=None):
@@ -689,21 +737,19 @@ def gate(diff_text, config=None):
         if removed_checks > 0:
             out.append(finding(RED, "ci-check-removed", path, "%d check command%s removed (tests, lint, type or secret scans)" %
                                (removed_checks, "" if removed_checks == 1 else "s")))
-        before, after = _thresholds(minus), _thresholds(plus)
+        before, after = _thresholds(minus, _scopes(f, "-")), _thresholds(plus, _scopes(f, "+"))
         for key in sorted(set(before) | set(after)):
             name, lower_is_weaker = key
-            was, now = before.get(key, []), after.get(key, [])
-            # The same values in another order is a reformat (a formatter sorting scopes), not a change.
-            if sorted(was) == sorted(now):
-                continue
-            # Occurrences pair up in order: a global and a per-folder `lines` are two thresholds, not one.
-            for b, a in zip(was, now):
+            # A global and a per-folder `lines` are two thresholds: each pairs with its own scope, so a formatter
+            # reordering scopes changes nothing and two scopes swapping values is still a weaker one.
+            pairs, gone = _pair(before.get(key, []), after.get(key, []))
+            for b, a in pairs:
                 if b != a:
                     weaker = a < b if lower_is_weaker else a > b
                     level, how = (RED, "weaker") if weaker else (SKIP, "stricter")
                     out.append(finding(level, "threshold", path, "%s %s: %g -> %g" % (name, how, b, a)))
-            if len(was) > len(now) and not any(re.search(re.escape(name), l) for l in plus):
-                out.append(finding(RED, "threshold", path, "%s removed (was %g)" % (name, was[len(now)])))
+            if gone and not any(re.search(re.escape(name), l) for l in plus):
+                out.append(finding(RED, "threshold", path, "%s removed (was %g)" % (name, gone[0])))
         # The same number of check commands can still check less (`pytest tests` -> `pytest tests/test_one.py`).
         changed = [l.strip() for l in runs(minus) if _checks([l]) and l.strip() not in {p.strip() for p in plus}]
         if changed and removed_checks <= 0:
