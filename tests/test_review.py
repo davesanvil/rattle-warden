@@ -220,6 +220,12 @@ class Mutations(unittest.TestCase):
         self.assertFinding("red", "build-config")
 
 
+    def test_dropping_a_test_is_read(self):
+        self.write("src/checks.rt", "#[test]\nfn sums() {\n    assert_eq!(1 + 1, 2);\n}\n")
+        shutil.copy(os.path.join(self.head, "src", "checks.rt"), os.path.join(self.base, "src", "checks.rt"))
+        self.edit("src/checks.rt", "#[test]\n", "")
+        self.assertFinding("read", "attrs")
+
     def test_unreadable_build_is_red(self):
         self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",,')
         self.assertFinding("red", "unread")

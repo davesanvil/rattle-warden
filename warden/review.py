@@ -125,7 +125,8 @@ def _review_fn(path, before, after, covered):
                                line, _show(before), _show(after)))
         return out
 
-    surface = fn["public"] or fn["test"]
+    # Either side counts, so making a function private or dropping #[test] still shows.
+    surface = any(x and (x["public"] or x["test"]) for x in (before, after))
     if not surface:
         if before and after and _same(before, after):
             return out
