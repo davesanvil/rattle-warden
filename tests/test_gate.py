@@ -1024,6 +1024,17 @@ class SecurityRecheck(unittest.TestCase):
                 if name == "whole file":
                     self.assertIn(("red", "tests-removed"), codes(git))
 
+    def test_5007289743_a_backtick_in_a_regex_opens_no_template(self):
+        for decl in ("const tick = /`/;", "const re = /[/`]+/g;", "if (/`'\"/.test(s)) x = 1;"):
+            with self.subTest(decl):
+                for mode, found in self.found_both(lambda r: r.edit("web/calc.test.js", 'import { add } from "./calc.js";\n',
+                                                                    'import { add } from "./calc.js";\n' + decl + "\n")).items():
+                    self.assertFalse(codes(found, "red"), (mode, found))
+        # A division is not a regex: the template after it still hides the assert.
+        found = self.found(lambda r: r.edit("web/calc.test.js", "  expect(add(0, 0)).toBe(0);\n",
+                                            "  const h = a / b / `\n  expect(add(0, 0)).toBe(0);\n  `;\n"))
+        self.assertIn(("red", "asserts-removed"), codes(found))
+
     def test_n1_docstrings_and_strings_stay_clean(self):
         for name, change in {
             "docstring added": lambda r: r.edit("tests/test_calc.py", "def test_add():\n", 'def test_add():\n    """Adds."""\n'),

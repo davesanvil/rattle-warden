@@ -311,6 +311,12 @@ def _scan(lines, path, start=None):
             if not py and line.startswith("/*", i):
                 in_block, i = True, i + 2
                 continue
+            if not py and ch == "/":
+                end = _regex_end(line, i, "".join(kept))
+                if end:  # a /regex/ literal: its quotes and backticks open no string
+                    kept.append("/re/")
+                    i = end
+                    continue
             if py and line.startswith(('"""', "\'\'\'"), i):
                 carry, i = line[i:i + 3], i + 3
                 continue
@@ -322,6 +328,32 @@ def _scan(lines, path, start=None):
             carry = "`"  # a template literal left open runs on to the next line
         out.append("".join(kept))
     return out, before, "*/" if in_block else carry
+
+
+# Where a "/" starts a regex literal rather than a division: after an operator, an opening bracket, a comma,
+# the start of the line, or a keyword that takes an expression.
+REGEX_BEFORE = re.compile(r"(^|[=(,:\[!&|?{};+\-*%<>~^]|\b(return|typeof|case|do|else|in|of|void|yield|await))\s*$")
+
+
+def _regex_end(line, i, before):
+    """The index just past a JavaScript /regex/ starting at line[i], or None when this "/" is a division or the
+    literal doesn't close on this line. Character classes may hold an unescaped "/"."""
+    if not REGEX_BEFORE.search(before):
+        return None
+    j, in_class = i + 1, False
+    while j < len(line):
+        c = line[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == "[":
+            in_class = True
+        elif c == "]":
+            in_class = False
+        elif c == "/" and not in_class:
+            return j + 1 if j > i + 1 else None
+        j += 1
+    return None
 
 
 def _code_lines(lines, path, start=None):
