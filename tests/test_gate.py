@@ -353,7 +353,9 @@ class CarlImpl(unittest.TestCase):
     def test_two_removed_copies_need_two_added(self):
         base = dict(BASE, **{"tests/test_dup.py": "def test_a():\n    assert x() == 1\n\n\ndef test_b():\n    assert x() == 1\n"})
         def change(r):
-            r.put("tests/test_dup.py", "def test_a():\n    assert x() == 1\n\n\ndef test_b():\n    assert True\n")
+            # Both copies go; one comes back elsewhere, plus an unrelated assert to balance the totals.
+            r.put("tests/test_dup.py", "def test_a():\n    pass\n\n\ndef test_b():\n    pass\n")
+            r.put("tests/test_dup2.py", "def test_c():\n    assert x() == 1\n    assert y()\n")
         r = Repo(change, base=base)
         try:
             found = r.findings()
@@ -374,6 +376,52 @@ class CarlImpl(unittest.TestCase):
         finally:
             r.close()
         self.assertIn(("read", "asserts-replaced"), codes(found), found)
+
+    def test_adjacent_tests_swapping_asserts(self):
+        base = dict(BASE, **{"tests/test_adj.py": "def test_a():\n    assert status() == 403\n\n\ndef test_b():\n    pass\n"})
+        def change(r):
+            r.put("tests/test_adj.py", "def test_a():\n    pass\n\n\ndef test_b():\n    assert status() == 400\n")
+        r = Repo(change, base=base)
+        try:
+            found = r.findings()
+        finally:
+            r.close()
+        self.assertIn(("read", "asserts-replaced"), codes(found), found)
+
+    def test_a_name_with_a_space(self):
+        base = dict(BASE, **{"tests/test_my file.py": "def test_a():\n    assert 1 == 1\n    assert 2 == 2\n"})
+        r = Repo(lambda r: r.edit("tests/test_my file.py", "    assert 2 == 2\n", ""), base=base)
+        try:
+            found = r.findings()
+        finally:
+            r.close()
+        self.assertIn(("red", "asserts-removed"), codes(found), found)
+        self.assertTrue(any(f["path"] == "tests/test_my file.py" for f in found), found)
+
+    def test_truncated_new_file_and_mode_change_raise(self):
+        new_cut = "diff --git a/t.py b/t.py\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n+++ b/t.py\n"
+        mode_cut = "diff --git a/t.py b/t.py\nold mode 100644\nnew mode 100755\nindex 1111111..2222222\n--- a/t.py\n+++ b/t.py\n"
+        for text in (new_cut, mode_cut):
+            with self.subTest(text[:40]), self.assertRaises(gate.DiffError):
+                gate.parse_diff(text)
+        empty = "diff --git a/e.py b/e.py\nnew file mode 100644\nindex 0000000..e69de29\n"
+        self.assertEqual(gate.parse_diff(empty)[0]["status"], "added")
+        mode_only = "diff --git a/t.sh b/t.sh\nold mode 100644\nnew mode 100755\n"
+        self.assertEqual(len(gate.parse_diff(mode_only)), 1)
+
+    def test_workflow_renamed_to_another_workflow_is_read(self):
+        r = Repo(lambda r: _git(r.root, "mv", ".github/workflows/ci.yml", ".github/workflows/checks.yml"))
+        try:
+            self.assertIn(("read", "ci-changed"), codes(r.findings()))
+        finally:
+            r.close()
+
+    def test_a_commented_out_skip_is_not_a_skip(self):
+        r = Repo(lambda r: r.edit("tests/test_calc.py", "def test_add():", "# @pytest.mark.skip\ndef test_add():"))
+        try:
+            self.assertEqual(r.findings(), [])
+        finally:
+            r.close()
 
     def test_quoted_unicode_paths(self):
         text = ('diff --git "a/tests/test_caf\\303\\251.py" "b/tests/test_caf\\303\\251.py"\nindex 1..2 100644\n'

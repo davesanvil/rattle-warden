@@ -108,6 +108,14 @@ def _unquote(path):
     return raw.decode("utf-8", "replace")
 
 
+def _untab(path):
+    # Git ends a ---/+++ name that holds a space with one tab; a name with a real tab would be quoted.
+    return path[:-1] if path.endswith("\t") else path
+
+
+EMPTY_BLOB = "e69de29"  # git's id for an empty file, shortened as in `index` lines
+
+
 def parse_diff(text):
     """[{old, new, status, minus: [lines], plus: [lines], binary}] from `git diff` or a GitHub .diff.
 
@@ -125,14 +133,15 @@ def parse_diff(text):
                 continue  # "\ No newline at end of file"
             if tag in (" ", ""):
                 old_left, new_left = old_left - 1, new_left - 1
+                cur["block"] += 1  # context ends a run of changes: an edit in place stays inside one run
             elif tag == "-":
                 old_left -= 1
                 cur["minus"].append(body)
-                cur["minus_at"].append(cur["hunks"])
+                cur["minus_at"].append(cur["block"])
             elif tag == "+":
                 new_left -= 1
                 cur["plus"].append(body)
-                cur["plus_at"].append(cur["hunks"])
+                cur["plus_at"].append(cur["block"])
             else:
                 raise DiffError("line %d: %r inside a hunk" % (n, line[:40]))
             if old_left < 0 or new_left < 0:
@@ -143,7 +152,7 @@ def parse_diff(text):
             old, new = (_unquote(m.group(1))[2:], _unquote(m.group(2))[2:]) if m else ("", "")
             cur = {"old": old, "new": new, "status": "modified",
                    "minus": [], "plus": [], "minus_at": [], "plus_at": [], "binary": False, "hunks": 0, "mode": False,
-                   "whole": False}
+                   "whole": False, "blobs": None, "block": 0}
             files.append(cur)
         elif not line.strip():
             continue  # a blank line between files carries nothing
@@ -153,6 +162,7 @@ def parse_diff(text):
             m = HUNK.match(line)
             old_left, new_left = int(m.group(1) or 1), int(m.group(2) or 1)
             cur["hunks"] += 1
+            cur["block"] += 1
         elif line.startswith("\\"):
             continue
         elif not line.startswith(HEADER):
@@ -171,10 +181,13 @@ def parse_diff(text):
             cur["new"] = _unquote(line.split(" to ", 1)[1])
         elif line.startswith("Binary files "):
             cur["binary"] = True
+        elif line.startswith("index "):
+            m = re.match(r"index ([0-9a-f]+)\.\.([0-9a-f]+)", line)
+            cur["blobs"] = (m.group(1), m.group(2)) if m else None
         elif line.startswith(("--- a/", '--- "a/')):
-            cur["old"] = _unquote(line[4:])[2:]  # the file headers are exact even when a name holds " b/"
+            cur["old"] = _unquote(_untab(line[4:]))[2:]  # the file headers are exact even when a name holds " b/"
         elif line.startswith(("+++ b/", '+++ "b/')):
-            cur["new"] = _unquote(line[4:])[2:]
+            cur["new"] = _unquote(_untab(line[4:]))[2:]
     if old_left or new_left:
         raise DiffError("input ends inside a hunk: truncated")
     for f in files:
@@ -182,11 +195,18 @@ def parse_diff(text):
         f["new"] = f["new"] or f["old"]
         if not f["new"]:
             raise DiffError("a file header names no path")
-        # A text change with no hunk is a header cut from its content, unless nothing but the mode or name changed,
-        # or the file is empty. Hunks cut between each other can't be seen here: prefer --git, or --expect-files.
-        empty = f["status"] in ("added", "deleted")
-        if not (f["binary"] or f["hunks"] or f["mode"] or f["whole"] or empty):
-            raise DiffError("%s has a header and no content: truncated" % f["new"])
+        # A text file whose content changed (an `index a..b` line) must show hunks, unless one side is the empty
+        # blob. No index line at all is a pure mode change or 100% rename. Anything else was cut short.
+        # Hunks cut between each other can't be seen in text: prefer --git, which reads git objects.
+        if f["binary"] or f["hunks"]:
+            continue
+        blobs = f["blobs"]
+        if blobs is None:
+            if not (f["mode"] or f["whole"]):
+                raise DiffError("%s has a header and no content: truncated" % f["new"])
+        elif not (blobs[0].startswith(EMPTY_BLOB) and blobs[1].strip("0") == "" or
+                  blobs[1].startswith(EMPTY_BLOB) and blobs[0].strip("0") == ""):
+            raise DiffError("%s changed content but shows none: truncated" % f["new"])
     return files
 
 
@@ -290,23 +310,26 @@ def gate(diff_text, config=None):
                            (len(gone), "" if len(gone) == 1 else "s", ", ".join(gone[:5]))))
     # An assert that turns up added anywhere moved, and one that closely matches an added assert in its own
     # file was edited in place; anything else is gone, even when the file's or the change's total balances.
-    # Each added line can vouch for one removed line only, so two removed copies need two added ones.
-    added = collections.Counter(l.strip() for f in tests for l in f["plus"])
+    # One inventory of added lines: each can vouch for one removed line only, exactly (anywhere: a move) or
+    # closely (same file and same run of changes: an edit in place), never both.
+    stock = [[f["new"], b, l.strip(), False] for f in tests for l, b in zip(f["plus"], f["plus_at"]) if l.strip()]
+    by_text = collections.defaultdict(list)
+    for item in stock:
+        by_text[item[2]].append(item)
     lost_here = []
     for f in tests:
         if f["status"] == "deleted":
             continue
-        # Fuzzy matches stay inside one hunk: an edit in place sits next to what it replaced.
-        pool = [(h, l.strip()) for l, h in zip(f["plus"], f["plus_at"]) if ASSERTION.search(l)]
         gone_n = 0
-        for l, h in ((x.strip(), h) for x, h in zip(f["minus"], f["minus_at"]) if ASSERTION.search(x)):
-            if added[l] > 0:
-                added[l] -= 1
+        for l, b in ((x.strip(), b) for x, b in zip(f["minus"], f["minus_at"]) if ASSERTION.search(x)):
+            exact = next((i for i in by_text.get(l, []) if not i[3]), None)
+            if exact:
+                exact[3] = True
                 continue
-            near = [p for p in pool if p[0] == h]
-            best = max(near, key=lambda p: difflib.SequenceMatcher(None, l, p[1]).ratio(), default=None)
-            if best is not None and difflib.SequenceMatcher(None, l, best[1]).ratio() >= 0.8 and not _weaker(l, best[1]):
-                pool.remove(best)
+            near = [i for i in stock if not i[3] and i[0] == f["new"] and i[1] == b and ASSERTION.search(i[2])]
+            best = max(near, key=lambda i: difflib.SequenceMatcher(None, l, i[2]).ratio(), default=None)
+            if best is not None and difflib.SequenceMatcher(None, l, best[2]).ratio() >= 0.8 and not _weaker(l, best[2]):
+                best[3] = True
             else:
                 gone_n += 1
         if gone_n:
@@ -350,9 +373,15 @@ def gate(diff_text, config=None):
             out.append(finding(RED, "tests-removed", f["old"], "test file renamed to %s, where the runner won't collect it" % f["new"]))
         if WORKFLOW.search(f["old"]) and not WORKFLOW.search(f["new"]):
             out.append(finding(RED, "ci-removed", f["old"], "workflow renamed to %s, where Actions won't run it" % f["new"]))
+        elif WORKFLOW.search(f["old"]) and not (f["minus"] or f["plus"]):
+            out.append(finding(READ, "ci-changed", f["new"], "workflow renamed from %s; check nothing keys on its name" % f["old"]))
 
     # Skips anywhere (markers can live outside test folders). Net per file, so a moved skip is not new.
+    # Source lines are read without comments, so a commented-out marker neither adds nor removes a skip.
     for f in files:
+        path = f["new"] if TEST_CODE.search(f["new"]) else f["old"]
+        if TEST_CODE.search(path):
+            f = dict(f, minus=[_code(l, path) for l in f["minus"]], plus=[_code(l, path) for l in f["plus"]])
         always = _count(f["plus"], SKIP_ALWAYS) - _count(f["minus"], SKIP_ALWAYS)
         guarded = _count(f["plus"], SKIP_IF) - _count(f["minus"], SKIP_IF)
         focused = _count(f["plus"], FOCUS) - _count(f["minus"], FOCUS) > 0
