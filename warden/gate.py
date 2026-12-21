@@ -217,7 +217,11 @@ def parse_diff(text):
 
 def load_config_at(repo, ref):
     """The .warden.json in BASE, not in the change: a PR can't loosen the gate that judges it."""
-    r = subprocess.run(["git", "-C", repo, "show", "%s:.warden.json" % ref], capture_output=True)
+    try:
+        sha = _commit(repo, ref)
+    except subprocess.CalledProcessError as e:
+        raise ValueError("can't resolve %r to a commit" % ref) from e
+    r = subprocess.run(["git", "-C", repo, "show", "%s:.warden.json" % sha], capture_output=True)
     return _parse_config(r.stdout.decode("utf-8")) if r.returncode == 0 else {"protected": [], "ignore": []}
 
 
@@ -509,9 +513,21 @@ def gate(diff_text, config=None):
     return out
 
 
+def _commit(repo, ref):
+    """The full SHA of the commit a ref names. A ref is never passed to git as an argument of its own after this,
+    so one that starts with "-" can't become an option (--output=FILE writes files)."""
+    if ref.startswith("-"):
+        raise subprocess.CalledProcessError(128, ["git", "rev-parse", ref], stderr=b"a ref can't start with -")
+    r = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}"],
+                       capture_output=True, check=True)
+    return r.stdout.decode("ascii").strip()
+
+
 def git_diff(repo, base, head):
     """`git diff -M base...head`, the PR view: changes on head since it left base."""
     # --text and no drivers: a .gitattributes in the change can't hide content or run a filter. Raw UTF-8 names.
+    # Explicit a/ and b/ prefixes: diff.noprefix or diff.mnemonicPrefix in the user's config would break the parser.
     return subprocess.run(["git", "-C", repo, "-c", "core.quotePath=false", "diff", "-M", "--no-color", "--text",
-                           "--no-ext-diff", "--no-textconv", "%s...%s" % (base, head)],
+                           "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
+                           "%s...%s" % (_commit(repo, base), _commit(repo, head)), "--"],
                           capture_output=True, check=True).stdout.decode("utf-8", "replace")

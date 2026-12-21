@@ -602,5 +602,36 @@ class Cli(unittest.TestCase):
             r.close()
 
 
+class RefsAndSize(unittest.TestCase):
+    """Security review F9 (option injection through refs) and F12 (quadratic matching)."""
+
+    def test_a_ref_cannot_be_a_git_option(self):
+        r = Repo(lambda r: None)
+        out = os.path.join(r.root, "pwn")
+        try:
+            for bad in ("--output=" + out, "-p"):
+                with self.subTest(bad):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        gate.git_diff(r.root, bad, "change")
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        gate.git_diff(r.root, "main", bad)
+                    with self.assertRaises(ValueError):
+                        gate.load_config_at(r.root, bad)
+            self.assertEqual([p for p in os.listdir(r.root) if p.startswith("pwn")], [])
+            # Through the CLI it is refused either way: argparse on 3.10 and 3.11 takes it for an option (exit 2), on 3.13
+            # it passes it on and the gate exits 3. Neither writes the file.
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                try:
+                    code = cli.main(["gate", "--git", r.root, "--output=" + out, "change"])
+                except SystemExit as e:
+                    code = e.code
+            self.assertIn(code, (2, 3))
+            self.assertFalse(os.path.exists(out + "...change"))
+            # A real ref still works, and the config is read at the commit it names.
+            self.assertEqual(gate.load_config_at(r.root, "main")["protected"], ["rules/*"])
+        finally:
+            r.close()
+
+
 if __name__ == "__main__":
     unittest.main()
