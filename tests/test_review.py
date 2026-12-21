@@ -180,9 +180,17 @@ class Mutations(unittest.TestCase):
         self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    **OPTS,')
         self.assertFinding("red", "unproved")
 
-    def test_computed_setting_is_read(self):
-        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    proved = select({"//x": False}),')
-        self.assertFinding("read", "computed")
+    def test_computed_setting_is_red(self):
+        # Security re-check of PR #4, B6: `not True`, `bool()` and a computed ** all evaluate to "proofs off".
+        for expr in ('select({"//x": False})', "not True", "bool()", "1 == 2"):
+            with self.subTest(expr):
+                self.setUp()
+                self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    proved = %s,' % expr)
+                self.assertFinding("red", "computed")
+                self.tearDown()
+        self.setUp()
+        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    **{"pro" + "ved": False},')
+        self.assertFinding("red", "computed")
 
     def test_macro_turning_proofs_off_is_red(self):
         self.write("defs.bzl", "def crate(name):\n    rattle_library(name = name, proved = False)\n")
@@ -315,6 +323,27 @@ class Mutations(unittest.TestCase):
                 self.assertFinding("red", "proved-false", findings)
                 self.tearDown()
         self.setUp()
+
+    def test_helper_name_rebound_by_unpacking_or_a_comprehension_is_red(self):
+        # Security re-check of PR #4, B1 and B2: bindings only saw plain names.
+        for body in ('alias, _x = rattle_library, 0\n\nalias(\n    name = "vault",\n    proved = False,\n)\n',
+                     '[alias] = [rattle_library]\n\nalias(\n    name = "vault",\n    proved = False,\n)\n',
+                     '[alias(name = "vault", proved = False) for alias in [rattle_library]]\n'):
+            with self.subTest(body):
+                self.setUp()
+                self.write("pkg/BUILD.bazel", 'load("@rattle//bazel:rules.bzl", "rattle_library")\n\n' + body)
+                self.assertFinding("red", "proved-false")
+                self.tearDown()
+        self.setUp()
+
+    def test_plain_bazel_helpers_stay_quiet(self):
+        self.write("pkg/BUILD.bazel", 'filegroup(name = "data", srcs = glob(["*.txt"]))\nalias(name = "a", actual = ":data")\n')
+        self.assertFalse([f for f in self.run_review() if f["level"] == "red"])
+
+    def test_prelude_is_red(self):
+        # Security re-check of PR #4, B5: Bazel prepends this file to every BUILD file.
+        self.write("tools/build_rules/prelude_bazel", 'load("@rattle//bazel:rules.bzl", alias = "rattle_library")\n')
+        self.assertFinding("red", "build-control")
 
     def test_other_load_change_is_read(self):
         self.edit("BUILD.bazel", 'load(', 'load("//tools:extra.bzl", "helper")\nload(')

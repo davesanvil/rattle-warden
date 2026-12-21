@@ -410,7 +410,8 @@ def _review_build(path, base, head):
         for kw in ("proved", "proves_on_build", "**"):
             ov, nv = ok.get(kw), nk.get(kw)
             if isinstance(nv, dict) and "expr" in nv and ov != nv:
-                out.append(finding(READ, "computed", path, "%s: %s is computed (%s); check what it evaluates to" %
+                # Fail closed: a switch that can't be read statically may evaluate to False (`not True`, `bool()`).
+                out.append(finding(RED, "computed", path, "%s: %s is computed (%s); it may turn proofs off" %
                                    (key, "**" if kw == "**" else kw, nv["expr"]), line))
     return out
 
@@ -450,6 +451,9 @@ def _review_control(path, base, head):
     if name == ".bazeliskrc" or path == "tools/bazel" or path.endswith("/tools/bazel"):
         return [finding(RED, "build-control", path, "decides which program runs as Bazel (bazelisk and bazel run "
                         "tools/bazel; .bazeliskrc picks the binary); nothing it builds can be trusted", None, None, diff)]
+    if path == "tools/build_rules/prelude_bazel" or path.endswith("/tools/build_rules/prelude_bazel"):
+        return [finding(RED, "build-control", path, "Bazel prepends this prelude to every BUILD file, so it can "
+                        "redefine or reload any rule they call", None, None, diff)]
     if name == ".bazelversion" and "/" in new:
         return [finding(RED, "build-control", path, "names a Bazel fork for bazelisk to download and run", None, None, diff)]
     if name.endswith(source.NATIVE):

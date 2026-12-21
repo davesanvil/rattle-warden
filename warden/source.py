@@ -21,7 +21,11 @@ CONTROL_SUFFIXES = (".patch",) + NATIVE
 
 def control(path):
     base = path.rsplit("/", 1)[-1]
-    return base in CONTROL_NAMES or base.endswith(CONTROL_SUFFIXES) or path == "tools/bazel" or path.endswith("/tools/bazel")
+    return base in CONTROL_NAMES or base.endswith(CONTROL_SUFFIXES) or path in WRAPPERS or path.endswith(tuple("/" + w for w in WRAPPERS))
+
+
+# tools/bazel runs in Bazel's place; Bazel prepends tools/build_rules/prelude_bazel to every BUILD file it reads.
+WRAPPERS = ("tools/bazel", "tools/build_rules/prelude_bazel")
 
 
 def relevant(path):

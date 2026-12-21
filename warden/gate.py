@@ -99,7 +99,7 @@ class DiffError(ValueError):
     """The input is not a whole unified diff. Never read as "nothing changed"."""
 
 
-HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 HEADER = ("old mode ", "new mode ", "deleted file mode", "new file mode", "similarity index ", "dissimilarity index ",
           "rename from ", "rename to ", "copy from ", "copy to ", "index ", "--- ", "+++ ", "Binary files ")
 
@@ -172,7 +172,7 @@ def parse_diff(text):
             old, new = (_unquote(m.group(1))[2:], _unquote(m.group(2))[2:]) if m else ("", "")
             cur = {"old": old, "new": new, "status": "modified",
                    "minus": [], "plus": [], "minus_at": [], "plus_at": [], "binary": False, "hunks": 0, "mode": False,
-                   "whole": False, "blobs": None, "block": 0, "seq": []}
+                   "whole": False, "blobs": None, "block": 0, "seq": [], "starts": []}
             files.append(cur)
         elif not line.strip():
             continue  # a blank line between files carries nothing
@@ -180,10 +180,11 @@ def parse_diff(text):
             raise DiffError("line %d: text before the first file header" % n)
         elif HUNK.match(line):
             m = HUNK.match(line)
-            old_left, new_left = int(m.group(1) or 1), int(m.group(2) or 1)
+            old_left, new_left = int(m.group(2) or 1), int(m.group(4) or 1)
             cur["hunks"] += 1
             cur["block"] += 1
             cur["seq"].append([])
+            cur["starts"].append((int(m.group(1)), int(m.group(3))))  # first old and new line numbers
         elif line.startswith("\\"):
             continue
         elif not line.startswith(HEADER):
@@ -262,15 +263,17 @@ def _match(path, globs):
     return any(fnmatch.fnmatch(path, g) or fnmatch.fnmatch(path.rsplit("/", 1)[-1], g) for g in globs)
 
 
-def _code_lines(lines, path, start=None):
+def _scan(lines, path, start=None):
     """The lines without their comments or long strings, so `# assert x` and an assert wrapped in a \"\"\"string\"\"\"
-    are not asserts. One quote-aware pass per line, with a JavaScript /* block comment */, a Python triple-quoted
-    string and a JavaScript `template` carried from one line to the next; code after a closed one stays.
-    start says what the first line is already inside: None, "*/" (a block comment) or a string's closing quote."""
+    are not asserts, plus the state before each line and at the end. One quote-aware pass per line, with a
+    JavaScript /* block comment */, a Python triple-quoted string and a JavaScript `template` carried from one
+    line to the next; code after a closed one stays. A state is None, "*/" (in a block comment) or the closing
+    quote of a string still open."""
     py = path.endswith(".py")
     in_block, carry = start == "*/", start if start not in (None, "*/") else None
-    out = []  # carry: the triple quote or backtick of a string still open
+    out, before = [], []
     for line in lines:
+        before.append("*/" if in_block else carry)
         if not py and not in_block and carry is None and line.strip().startswith("*") and not line.strip().startswith("**"):
             out.append("")  # the middle of a block comment whose opening line sits in context, outside the diff
             continue
@@ -308,7 +311,7 @@ def _code_lines(lines, path, start=None):
             if not py and line.startswith("/*", i):
                 in_block, i = True, i + 2
                 continue
-            if py and line.startswith(('"""', "'''"), i):
+            if py and line.startswith(('"""', "\'\'\'"), i):
                 carry, i = line[i:i + 3], i + 3
                 continue
             if ch in "'\"`":
@@ -317,56 +320,87 @@ def _code_lines(lines, path, start=None):
             i += 1
         if quote == "`":
             carry = "`"  # a template literal left open runs on to the next line
-        code = "".join(kept)
-        # A Python line that is only a string is a value nobody runs: `"assert f(3) == 4"` asserts nothing.
-        if py and PY_BARE_STRING.match(code):
-            code = ""
-        out.append(code)
-    return out
+        out.append("".join(kept))
+    return out, before, "*/" if in_block else carry
 
 
-# A statement that is a lone string literal, with an optional prefix such as r or b.
-PY_BARE_STRING = re.compile(r"""^\s*(?:[rRbBuUfF]{1,2})?(["'])(?:\\.|(?!\1).)*\1\s*;?\s*$""")
+def _code_lines(lines, path, start=None):
+    return _scan(lines, path, start)[0]
 
 
 def _code(line, path):
     return _code_lines([line], path)[0]
 
 
+# The text inside a one-line string, so `"assert f(5) == 6"` or `"expect(x)";` asserts nothing. The two branches
+# are disjoint (an escape, or any other character), so the match is linear however many escapes a string holds.
+QUOTED = re.compile(r"""(["'`])(?:\\.|(?!\1)[^\\])*(?:\1|$)""")
+
+
+def _is_assert(line):
+    """Whether a code line holds an assert, with string text ignored. TEST_DEF and TEST_NAME still read the text."""
+    return bool(ASSERTION.search(QUOTED.sub(lambda m: m.group(1) * 2, line)))
+
+
+def _asserts(lines):
+    return sum(1 for l in lines if _is_assert(l))
+
+
 def _hunk_start(hunk, path):
-    """Whether a hunk opens inside a comment or long string that began above it, out of the diff's sight.
-    Read the old side every way it could start and keep the reading that finds the most asserts: a wrong
-    start hides real code, and the old side is the base, which the change can't shape. Ties read as code."""
+    """Without the files, whether a hunk opens inside a comment or long string that began above it, out of the
+    diff's sight. Read the old side every way it could start and keep the reading that finds the most asserts.
+    It is a guess (a base with assert text in a long string can fool it); `--git` reads the real state."""
     old = [b for t, b in hunk if t in (" ", "-")]
     text = "\n".join(old)
     # A start whose closing mark never shows reads the whole hunk as text: it can't win, so skip the reading.
-    starts = [None] + [st for st in (('"""', "'''") if path.endswith(".py") else ("*/", "`")) if st in text]
+    starts = [None] + [st for st in (('"""', "\'\'\'") if path.endswith(".py") else ("*/", "`")) if st in text]
     if len(starts) == 1 or not ASSERTION.search(text):  # nothing to hide or nothing to find: read it as code
         return None
-    return max(starts, key=lambda st: _count(_code_lines(old, path, st), ASSERTION))
+    return max(starts, key=lambda st: _asserts(_code_lines(old, path, st)))
+
+
+def _start(f, i, tag, path):
+    """The state at the top of hunk i on one side: from the whole file when we have it, else a guess."""
+    states = f.get("old_states" if tag == "-" else "new_states")
+    if states is not None:
+        first = f["starts"][i][0 if tag == "-" else 1]
+        return states[first - 1] if 0 < first <= len(states) else None
+    return _hunk_start(f["seq"][i], path)
 
 
 def _side(f, tag, path):
     """One side's changed lines ("-" or "+") without comments, read through the hunk's context lines, so a block
-    comment opened or closed on an unchanged line still counts. Both sides of a hunk start in the same state."""
+    comment opened or closed on an unchanged line still counts."""
     out = []
-    for hunk in f["seq"]:
+    for i, hunk in enumerate(f["seq"]):
         lines = [(t, b) for t, b in hunk if t in (" ", tag)]
-        out += [c for (t, _), c in zip(lines, _code_lines([b for _, b in lines], path, _hunk_start(hunk, path))) if t == tag]
+        out += [c for (t, _), c in zip(lines, _code_lines([b for _, b in lines], path, _start(f, i, tag, path))) if t == tag]
     return out
 
 
-def _context_asserts(f, path):
-    """Asserts on unchanged lines, as read before and after the change. Wrapping untouched asserts in new
-    \"\"\" or /* */ lines leaves them in the diff only as context, so count them on both sides too."""
-    was = now = 0
-    for hunk in f["seq"]:
+def _hidden(f, path):
+    """Asserts and tests lost on unchanged lines: a string or comment the change opens around them. With both whole
+    files, the difference between the files' counts and the changed lines' counts; else the hunks' context lines.
+    Also whether a hunk's new side ends inside a string or comment that its old side doesn't: code below it
+    stops running, out of the diff's sight."""
+    if "old_lines" in f:
+        old, new = _code_lines(f["old_lines"], path), _code_lines(f["new_lines"], path)
+        files = (_asserts(old) - _asserts(new), _count(old, TEST_DEF) - _count(new, TEST_DEF))
+        lines = (_asserts(f["minus"]) - _asserts(f["plus"]), _count(f["minus"], TEST_DEF) - _count(f["plus"], TEST_DEF))
+        return files[0] - lines[0], files[1] - lines[1], False
+    asserts = tests = 0
+    left_open = False
+    for i, hunk in enumerate(f["seq"]):
         old = [(t, b) for t, b in hunk if t in (" ", "-")]
         new = [(t, b) for t, b in hunk if t in (" ", "+")]
-        st = _hunk_start(hunk, path)
-        was += sum(1 for (t, _), c in zip(old, _code_lines([b for _, b in old], path, st)) if t == " " and ASSERTION.search(c))
-        now += sum(1 for (t, _), c in zip(new, _code_lines([b for _, b in new], path, st)) if t == " " and ASSERTION.search(c))
-    return was, now
+        o_code, _, o_end = _scan([b for _, b in old], path, _start(f, i, "-", path))
+        n_code, _, n_end = _scan([b for _, b in new], path, _start(f, i, "+", path))
+        o_ctx = [c for (t, _), c in zip(old, o_code) if t == " "]
+        n_ctx = [c for (t, _), c in zip(new, n_code) if t == " "]
+        asserts += _asserts(o_ctx) - _asserts(n_ctx)
+        tests += _count(o_ctx, TEST_DEF) - _count(n_ctx, TEST_DEF)
+        left_open = left_open or (n_end is not None and o_end is None)
+    return asserts, tests, left_open
 
 
 def _hash_code(line):
@@ -587,8 +621,9 @@ def _pair(was, now):
     return pairs, [b[1] for b in was[len(now):]]
 
 
-def gate(diff_text, config=None):
-    """Findings for one diff, most serious first."""
+def gate(diff_text, config=None, read=None):
+    """Findings for one diff, most serious first. read(side, path), when given, returns a whole file's text on
+    the "old" or "new" side (None if absent), so test files are read from the top instead of guessed from hunks."""
     config = config or {"protected": [], "ignore": []}
     protected = DEFAULT_PROTECTED + config["protected"]
     # ignore never hides a protected file, or a PR could ignore the rules it is changing.
@@ -609,13 +644,26 @@ def gate(diff_text, config=None):
     for f in files:
         if (TEST_PATH.search(f["new"]) or TEST_PATH.search(f["old"])) and (TEST_CODE.search(f["new"]) or TEST_CODE.search(f["old"])):
             path = f["new"] if TEST_CODE.search(f["new"]) else f["old"]
-            was, now = _context_asserts(f, path)
-            tests.append(dict(f, minus=_side(f, "-", path), plus=_side(f, "+", path), hidden=was - now))
-    lost_tests = sum(_count(f["minus"], TEST_DEF) for f in tests) - sum(_count(f["plus"], TEST_DEF) for f in tests)
-    lost_asserts = sum(_count(f["minus"], ASSERTION) - _count(f["plus"], ASSERTION) + f["hidden"] for f in tests)
+            f = dict(f)
+            if read:
+                old = read("old", f["old"]) if f["status"] != "added" else ""
+                new = read("new", f["new"]) if f["status"] != "deleted" else ""
+                if old is not None and new is not None:
+                    f["old_lines"], f["new_lines"] = old.splitlines(), new.splitlines()
+                    f["old_states"] = _scan(f["old_lines"], path)[1]
+                    f["new_states"] = _scan(f["new_lines"], path)[1]
+            f["minus"], f["plus"] = _side(f, "-", path), _side(f, "+", path)
+            f["hidden"], f["hidden_tests"], f["left_open"] = _hidden(f, path)
+            tests.append(f)
+    lost_tests = sum(_count(f["minus"], TEST_DEF) - _count(f["plus"], TEST_DEF) + f["hidden_tests"] for f in tests)
+    lost_asserts = sum(_asserts(f["minus"]) - _asserts(f["plus"]) + f["hidden"] for f in tests)
     where = ", ".join(sorted({f["new"] for f in tests
-                              if _count(f["minus"], TEST_DEF) + _count(f["minus"], ASSERTION) + f["hidden"] >
-                              _count(f["plus"], TEST_DEF) + _count(f["plus"], ASSERTION)})[:5])
+                              if _count(f["minus"], TEST_DEF) + _asserts(f["minus"]) + f["hidden"] + f["hidden_tests"] >
+                              _count(f["plus"], TEST_DEF) + _asserts(f["plus"])})[:5])
+    for f in tests:
+        if f["left_open"]:
+            out.append(finding(RED, "text-left-open", f["new"], "a string or comment opened here runs past the change; "
+                               "tests and asserts below it stop running"))
     # Net counting lets an added test hide a removed one, so also look by name and per file. A loss the
     # totals hide is READ: it is often a rename or a split, but a reviewer should see which one it is.
     names = lambda side: collections.Counter((m.group(1) or m.group(2)) for f in tests for l in f[side] for m in [TEST_NAME.search(l)] if m)
@@ -631,14 +679,14 @@ def gate(diff_text, config=None):
     by_text, by_run = collections.defaultdict(list), collections.defaultdict(list)
     for item in stock:
         by_text[item[2]].append(item)
-        if ASSERTION.search(item[2]):
+        if _is_assert(item[2]):
             by_run[(item[0], item[1])].append(item)
     lost_here = []
     for f in tests:
         if f["status"] == "deleted":
             continue
         gone_n = 0
-        for l, b in ((x.strip(), b) for x, b in zip(f["minus"], f["minus_at"]) if ASSERTION.search(x)):
+        for l, b in ((x.strip(), b) for x, b in zip(f["minus"], f["minus_at"]) if _is_assert(x)):
             exact = next((i for i in by_text.get(l, []) if not i[3]), None)
             if exact:
                 exact[3] = True
@@ -865,3 +913,17 @@ def git_diff(repo, base, head):
                            "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
                            "%s...%s" % (_commit(repo, base), _commit(repo, head)), "--"],
                           capture_output=True, check=True).stdout.decode("utf-8", "replace")
+
+
+def git_reader(repo, base, head):
+    """read(side, path) for gate(): a whole file at the merge base ("old", what git_diff compares against) or at
+    head ("new"), or None when it can't be read. Blobs are read raw: no textconv or filter runs."""
+    head_sha = _commit(repo, head)
+    old_sha = subprocess.run(["git", "-C", repo, "merge-base", _commit(repo, base), head_sha],
+                             capture_output=True, check=True).stdout.decode("ascii").strip()
+
+    def read(side, path):
+        r = subprocess.run(["git", "-C", repo, "cat-file", "blob", "%s:%s" % (old_sha if side == "old" else head_sha, path)],
+                           capture_output=True)
+        return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+    return read

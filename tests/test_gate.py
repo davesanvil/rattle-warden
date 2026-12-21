@@ -98,9 +98,11 @@ class Repo:
     def rm(self, path):
         _git(self.root, "rm", "-q", path)
 
-    def findings(self):
+    def findings(self, whole=not os.environ.get("WARDEN_TEST_DIFF_ONLY")):
+        # whole: read test files whole, as `gate --git` does; else from the diff alone, as `gate --diff` does.
         text = gate.git_diff(self.root, "main", "change")
-        return gate.gate(text, gate.load_config_at(self.root, "main"))
+        read = gate.git_reader(self.root, "main", "change") if whole else None
+        return gate.gate(text, gate.load_config_at(self.root, "main"), read)
 
     def close(self):
         self.tmp.cleanup()
@@ -964,6 +966,63 @@ class SecurityRecheck(unittest.TestCase):
         for name, change in cases.items():
             with self.subTest(name):
                 self.assertIn(("red", "asserts-removed"), codes(self.found(change)))
+
+    def found_both(self, change):
+        """Findings from the diff alone and with the files read whole, as `gate --diff` and `gate --git` do."""
+        r = Repo(change)
+        try:
+            return {"diff": r.findings(whole=False), "git": r.findings(whole=True)}
+        finally:
+            r.close()
+
+    def test_pr4_r1_many_escapes_in_a_test_string_stay_fast(self):
+        line = '    "' + "\\x00" * 5000 + '",  # data\n'
+        start = time.monotonic()
+        add = lambda r: r.edit("tests/test_calc.py", "def test_add_floats", "DATA = [\n" + line + "]\n\n\ndef test_add_floats")
+        for mode, found in self.found_both(add).items():
+            self.assertFalse(codes(found, "red"), mode)
+        self.assertLess(time.monotonic() - start, 10)
+
+    SAMPLE = TEST + 'SAMPLE = """\nassert a == 1\nassert b == 2\nassert c == 3\n"""\n'
+
+    def test_pr4_r2_a_string_full_of_assert_text_cannot_hide_a_removed_assert(self):
+        def change(r):
+            r._write({"tests/test_calc.py": self.SAMPLE.replace("    assert add(0.5, 0.5) == 1.0\n", "    pass\n")
+                      .replace("assert b == 2", "assert b ==  2")})
+        r = Repo(change, base=dict(BASE, **{"tests/test_calc.py": self.SAMPLE}))
+        try:
+            self.assertIn(("red", "asserts-removed"), codes(r.findings(whole=True)))
+        finally:
+            r.close()
+
+    def test_pr4_b3_assert_text_in_a_one_line_string_is_not_an_assert(self):
+        for name, new in {"assigned": '    _ = "assert add(0.5, 0.5) == 1.0"\n',
+                          "joined": '    "assert add(0.5, 0.5) " "== 1.0"\n',
+                          "in a tuple": '    ("assert add(0.5, 0.5) == 1.0", None)\n'}.items():
+            with self.subTest(name):
+                found = self.found(lambda r: r.edit("tests/test_calc.py", "    assert add(0.5, 0.5) == 1.0\n", new))
+                self.assertIn(("red", "asserts-removed"), codes(found))
+        found = self.found(lambda r: r.edit("web/calc.test.js", "  expect(add(0, 0)).toBe(0);", '  "expect(add(0, 0)).toBe(0)";'))
+        self.assertIn(("red", "asserts-removed"), codes(found))
+
+    FAR = ("import pytest\nfrom calc import add\n\n\ndef test_add():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n"
+           "    assert add(1, 2) == 3\n    e = 5\n    f = 6\n    g = 7\n    h = 8\n")
+
+    def test_pr4_b4_a_wrapper_far_from_the_asserts_is_red(self):
+        q = "'" * 3
+        far_apart = self.FAR.replace("    a = 1\n", "    a = 1\n    %s\n" % q, 1).replace("    h = 8\n", "    h = 8\n    %s\n" % q, 1)
+        whole_file = "_ = %s\n" % q + self.FAR + q + "\n"
+        for name, new in {"far apart": far_apart, "whole file": whole_file}.items():
+            with self.subTest(name):
+                r = Repo(lambda r: r._write({"tests/test_calc.py": new}), base=dict(BASE, **{"tests/test_calc.py": self.FAR}))
+                try:
+                    diff, git = r.findings(whole=False), r.findings(whole=True)
+                finally:
+                    r.close()
+                self.assertTrue(codes(diff, "red") & {("red", "asserts-removed"), ("red", "text-left-open")}, diff)
+                self.assertIn(("red", "asserts-removed"), codes(git))
+                if name == "whole file":
+                    self.assertIn(("red", "tests-removed"), codes(git))
 
     def test_n1_docstrings_and_strings_stay_clean(self):
         for name, change in {

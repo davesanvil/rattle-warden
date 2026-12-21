@@ -98,7 +98,7 @@ def _remaps_rattle(root):
 
 def wrappers(root):
     """Files that make bazel or bazelisk run something other than Bazel. Checked before the build runs."""
-    found = [p for p in ("tools/bazel", ".bazeliskrc") if os.path.lexists(os.path.join(root, p))]
+    found = [p for p in ("tools/bazel", ".bazeliskrc", "tools/build_rules/prelude_bazel") if os.path.lexists(os.path.join(root, p))]
     if "/" in (_read(os.path.join(root, ".bazelversion")) or ""):
         found.append(".bazelversion (names a fork)")
     return found

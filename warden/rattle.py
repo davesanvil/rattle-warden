@@ -402,6 +402,10 @@ def _literal(node):
         return {"expr": ast.unparse(node)}
 
 
+# The keywords that decide what a Rattle rule proves or assumes. No Bazel helper takes any of them.
+PROOF_KEYS = ("proved", "proves_on_build", "unproved", "unproved_tests", "axioms", "cc_deps", "rust_deps")
+
+
 def parse_build(text, path=""):
     """Return {"rules": {key: {...}}, "bindings": {name: source}, "warnings": [...]} for a BUILD.bazel file.
 
@@ -455,9 +459,10 @@ def _parse_build(text, path):
         if not isinstance(node, ast.Call) or not node.keywords:
             continue
         func = ast.unparse(node.func)
-        # Bazel's own helpers carry no proof switches, unless a load() or an assignment rebinds the name:
-        # `load("@rattle//bazel:rules.bzl", alias = "rattle_library")` makes `alias(...)` a Rattle rule.
-        if func in ("load", "glob", "select", "package", "exports_files", "filegroup", "alias") and func not in out["bindings"]:
+        # Bazel's own helpers carry no proof switches. One that does was rebound to a Rattle rule, by a load(), an
+        # assignment, an unpacking or a comprehension (`alias, _ = rattle_library, 0`): read it as a rule.
+        if func in ("load", "glob", "select", "package", "exports_files", "filegroup", "alias") and func not in out["bindings"] \
+                and not any(k.arg is None or k.arg in PROOF_KEYS for k in node.keywords):
             continue
         kw = {}
         for k in node.keywords:
