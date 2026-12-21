@@ -112,6 +112,7 @@ JavaScript/TypeScript and GitHub Actions.
 | A protected file deleted (`CODEOWNERS`, `.warden.json`, and the globs you list) | RED |
 | A conditional skip (`skipif`, `skipUnless`, `pytest.skip(...)`) added to an existing test file | READ |
 | Test files deleted, test support (`conftest.py`, fixtures, helpers) changed, a workflow changed | READ |
+| Asserts removed and not found again, even when the totals balance; tests gone by name; a check command changed in place; a binary test file changed | READ |
 | Lint or type suppressions added (`noqa`, `type: ignore`, `eslint-disable`, `@ts-ignore`, `nosec`...) | READ |
 | A protected file changed | READ |
 | A threshold raised | SKIP |
@@ -131,10 +132,10 @@ It is read from the **base** ref, so a pull request can't loosen the gate that j
 never hides a protected file. In Actions, use `with: { command: gate, fail-on: never }` and
 `fetch-depth: 0`.
 
-Calibrated on 408 recent pull requests written mostly by coding agents across five private
-repositories: 5 RED (all real removals of tests, asserts or CI steps, each with a stated reason a
-reviewer should confirm), 80 READ, 323 clean, about 40 ms each. The first draft flagged 25; the 20 it
-dropped were conditional skips guarding new tests on a missing tool, and a `grep ... || true`.
+Calibrated on 408 real pull requests, 319 of them written by coding agents: 5 RED (each a real removal
+of tests, asserts or a CI step, with a stated reason a reviewer should confirm), 103 READ, 300 clean,
+about 40 ms each. A diff it can't read whole (truncated, garbled, or with fewer files than
+`--expect-files N`) exits 3; it is never reported clean.
 
 ## What it checks
 

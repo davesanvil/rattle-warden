@@ -4,6 +4,7 @@
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 
@@ -29,7 +30,9 @@ def _markdown(result, limit_skip=8, titles=TITLES):
         for f in shown:
             # Paths come from the change itself; no backtick may close the code span early.
             at = ("%s:%s" % (f["path"], f["line"]) if f.get("line") else f["path"]).replace("`", "'")
-            lines.append("- `%s` %s" % (at, f["message"]))
+            # Messages can quote the change; keep them on one line and out of Markdown's way.
+            msg = re.sub(r"[`\r\n]", "'", f["message"])
+            lines.append("- `%s` %s" % (at, msg if len(msg) <= 300 else msg[:297] + "..."))
             for tag in ("before", "after"):
                 if f.get(tag):
                     lines += ["  - %s:" % tag, "", "    ```", *("    " + l for l in f[tag].splitlines()), "    ```"]
@@ -72,6 +75,8 @@ def main(argv=None):
     g.add_argument("--git", nargs=3, metavar=("REPO", "BASE", "HEAD"), help="diff HEAD against where it left BASE")
     g.add_argument("--config", metavar="FILE", help=".warden.json with protected and ignore globs "
                                                    "(default: the .warden.json in BASE with --git)")
+    g.add_argument("--expect-files", type=int, metavar="N",
+                   help="exit 3 unless the diff covers exactly N files (a PR's changed_files), to catch a truncated download")
     g.add_argument("--json", action="store_true")
     g.add_argument("--fail-on", choices=("red", "read", "never"), default="never",
                    help="lowest level that gives a non-zero exit (default: never, report only)")
@@ -114,8 +119,16 @@ def main(argv=None):
             text = sys.stdin.read() if a.diff == "-" else open(a.diff, encoding="utf-8", errors="replace").read()
             repo = None
         config = gate.load_file(a.config) if a.config else gate.load_config_at(repo, base) if repo else None
-        found = gate.gate(text, config)
-        result = {"kind": "gate", "base": base, "head": head, "changed_files": len(gate.parse_diff(text)),
+        try:
+            parsed = gate.parse_diff(text)
+            if a.expect_files is not None and len(parsed) != a.expect_files:
+                raise gate.DiffError("%d files in the diff, %d expected" % (len(parsed), a.expect_files))
+            found = gate.gate(text, config)
+        except gate.DiffError as e:
+            # A diff that can't be read whole has not passed: say so, never report it clean.
+            sys.stderr.write("warden gate could not read the change: %s\n" % e)
+            return 3
+        result = {"kind": "gate", "base": base, "head": head, "changed_files": len(parsed),
                   "findings": found, "clean": "Nothing in this change makes a passing check mean less."}
         sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n" if a.json
                          else _markdown(result, titles=GATE_TITLES))

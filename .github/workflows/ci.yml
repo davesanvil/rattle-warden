@@ -37,3 +37,8 @@ jobs:
         with:
           base: HEAD~1
           fail-on: never
+      - uses: ./
+        with:
+          command: gate
+          base: HEAD~1
+          fail-on: never

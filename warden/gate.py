@@ -14,6 +14,7 @@ CI in GitHub Actions workflows.
 """
 
 import collections
+import difflib
 import fnmatch
 import json
 import re
@@ -57,33 +58,78 @@ CONFIG_FILE = re.compile(r"(^|/)(pyproject\.toml|setup\.cfg|tox\.ini|pytest\.ini
 DEFAULT_PROTECTED = ["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".warden.json"]
 
 
+class DiffError(ValueError):
+    """The input is not a whole unified diff. Never read as "nothing changed"."""
+
+
+HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+HEADER = ("old mode ", "new mode ", "deleted file mode", "new file mode", "similarity index ", "dissimilarity index ",
+          "rename from ", "rename to ", "copy from ", "copy to ", "index ", "--- ", "+++ ", "Binary files ")
+
+
 def parse_diff(text):
-    """[{old, new, status, minus: [lines], plus: [lines]}] from `git diff` or a GitHub .diff."""
-    files, cur = [], None
-    for line in text.splitlines():
+    """[{old, new, status, minus: [lines], plus: [lines], binary}] from `git diff` or a GitHub .diff.
+
+    Hunk line counts are checked, so a truncated or garbled download raises DiffError instead of
+    looking like a small, clean change. Empty input is a real empty change."""
+    files, cur, old_left, new_left = [], None, 0, 0
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    for n, line in enumerate(lines, 1):
+        if old_left or new_left:
+            # Inside a hunk: every line is content, even one that starts "---" or "diff --git".
+            tag, body = line[:1], line[1:]
+            if tag == "\\":
+                continue  # "\ No newline at end of file"
+            if tag in (" ", ""):
+                old_left, new_left = old_left - 1, new_left - 1
+            elif tag == "-":
+                old_left -= 1
+                cur["minus"].append(body)
+            elif tag == "+":
+                new_left -= 1
+                cur["plus"].append(body)
+            else:
+                raise DiffError("line %d: %r inside a hunk" % (n, line[:40]))
+            if old_left < 0 or new_left < 0:
+                raise DiffError("line %d: hunk longer than its header says" % n)
+            continue
         if line.startswith("diff --git "):
             m = re.match(r"diff --git a/(.*) b/(.*)$", line)
             cur = {"old": m.group(1) if m else "", "new": m.group(2) if m else "", "status": "modified",
                    "minus": [], "plus": [], "binary": False}
             files.append(cur)
         elif cur is None:
+            raise DiffError("line %d: text before the first file header" % n)
+        elif HUNK.match(line):
+            m = HUNK.match(line)
+            old_left, new_left = int(m.group(1) or 1), int(m.group(2) or 1)
+        elif line.startswith("\\"):
             continue
+        elif not line.startswith(HEADER):
+            raise DiffError("line %d: %r is not part of a unified diff" % (n, line[:40]))
         elif line.startswith("new file mode"):
             cur["status"] = "added"
         elif line.startswith("deleted file mode"):
             cur["status"] = "deleted"
-        elif line.startswith("rename from "):
-            cur["status"], cur["old"] = "renamed", line[len("rename from "):]
-        elif line.startswith("rename to "):
-            cur["new"] = line[len("rename to "):]
+        elif line.startswith(("rename from ", "copy from ")):
+            cur["status"], cur["old"] = "renamed", line.split(" from ", 1)[1]
+        elif line.startswith(("rename to ", "copy to ")):
+            cur["new"] = line.split(" to ", 1)[1]
         elif line.startswith("Binary files "):
             cur["binary"] = True
-        elif line.startswith("+++") or line.startswith("---"):
-            continue
-        elif line.startswith("+"):
-            cur["plus"].append(line[1:])
-        elif line.startswith("-"):
-            cur["minus"].append(line[1:])
+        elif line.startswith("--- a/") and not cur["old"]:
+            cur["old"] = line[6:]  # quoted or odd names: take them from the file headers
+        elif line.startswith("+++ b/") and not cur["new"]:
+            cur["new"] = line[6:]
+    if old_left or new_left:
+        raise DiffError("input ends inside a hunk: truncated")
+    for f in files:
+        f["old"] = f["old"] or f["new"]
+        f["new"] = f["new"] or f["old"]
+        if not f["new"]:
+            raise DiffError("a file header names no path")
     return files
 
 
@@ -126,9 +172,14 @@ def gate(diff_text, config=None):
     config = config or {"protected": [], "ignore": []}
     protected = DEFAULT_PROTECTED + config["protected"]
     # ignore never hides a protected file, or a PR could ignore the rules it is changing.
-    files = [f for f in parse_diff(diff_text) if not f["binary"] and
-             (not _match(f["new"], config["ignore"]) or _match(f["new"], protected) or _match(f["old"], protected))]
+    every = [f for f in parse_diff(diff_text)
+             if not _match(f["new"], config["ignore"]) or _match(f["new"], protected) or _match(f["old"], protected)]
+    files = [f for f in every if not f["binary"]]
     out = []
+    # A binary file has no lines to count, so a binary test fixture changing is something to read.
+    for f in every:
+        if f["binary"] and (TEST_PATH.search(f["new"]) or TEST_PATH.search(f["old"])):
+            out.append(finding(READ, "binary-test-file", f["new"], "binary test file %s; its content can't be compared" % f["status"]))
 
     # Tests and asserts: net across every test file, so moving them between files is not a loss.
     tests = [f for f in files if TEST_PATH.search(f["new"]) or TEST_PATH.search(f["old"])]
@@ -144,15 +195,29 @@ def gate(diff_text, config=None):
     if gone and lost_tests <= 0:
         out.append(finding(READ, "tests-replaced", where or "(tests)", "%d test%s no longer present by name: %s" %
                            (len(gone), "" if len(gone) == 1 else "s", ", ".join(gone[:5]))))
-    # An assert whose exact line turns up added elsewhere moved; one that turns up nowhere is gone.
+    # An assert that turns up added anywhere moved, and one that closely matches an added assert in its own
+    # file was edited in place; anything else is gone, even when the file's or the change's total balances.
     added = {l.strip() for f in tests for l in f["plus"]}
-    # Only a file that ends with fewer asserts counts; an assert edited in place is a change, not a loss.
-    shrunk = sorted({f["new"] for f in tests if f["status"] != "deleted" and
-                     _count(f["minus"], ASSERTION) > _count(f["plus"], ASSERTION)
-                     for l in f["minus"] if ASSERTION.search(l) and l.strip() not in added})
-    if shrunk and lost_asserts <= 0:
-        out.append(finding(READ, "asserts-moved", ", ".join(shrunk[:5]),
-                           "assertions removed here while others were added elsewhere; check the removed ones still hold"))
+    lost_here = []
+    for f in tests:
+        if f["status"] == "deleted":
+            continue
+        pool = [l.strip() for l in f["plus"] if ASSERTION.search(l)]
+        gone_n = 0
+        for l in (x.strip() for x in f["minus"] if ASSERTION.search(x)):
+            if l in added:
+                continue
+            best = max(pool, key=lambda p: difflib.SequenceMatcher(None, l, p).ratio(), default=None)
+            if best is not None and difflib.SequenceMatcher(None, l, best).ratio() >= 0.8:
+                pool.remove(best)
+            else:
+                gone_n += 1
+        if gone_n:
+            lost_here.append((f["new"], gone_n))
+    if lost_here and lost_asserts <= 0:
+        out.append(finding(READ, "asserts-replaced", ", ".join(p for p, _ in lost_here[:5]),
+                           "%d assertion%s removed and not found again, though the totals balance; check what replaced them" %
+                           (sum(n for _, n in lost_here), "" if sum(n for _, n in lost_here) == 1 else "s")))
 
     # Tests removed with the code they cover are still removed; say so, so the reviewer can confirm it.
     src_gone = sum(1 for f in files if f["status"] == "deleted" and f not in tests)
@@ -161,7 +226,7 @@ def gate(diff_text, config=None):
         out.append(finding(RED, "tests-removed", where or "(tests)",
                            "%d test%s removed, net across the change%s" % (lost_tests, "" if lost_tests == 1 else "s", with_src)))
     if lost_asserts > 0:
-        # Any net loss is RED: across 408 real agent PRs only one lost asserts at all, so a lower bar costs no noise.
+        # Any net loss is RED: in a 408-PR calibration set only one PR lost asserts at all, so a lower bar costs no noise.
         out.append(finding(RED, "asserts-removed", where or "(tests)",
                            "%d assertion%s removed, net across the change" % (lost_asserts, "" if lost_asserts == 1 else "s")))
     for f in tests:
@@ -234,8 +299,8 @@ def gate(diff_text, config=None):
             out.append(finding(READ, "suppression", f["new"], "%d check suppression%s added (noqa, type: ignore, eslint-disable...)" %
                                (added, "" if added == 1 else "s")))
 
-    # Protected paths: the files a team treats as rules.
-    for f in files:
+    # Protected paths: the files a team treats as rules. Binary ones too.
+    for f in every:
         path = f["old"] if f["status"] == "deleted" else f["new"]
         if _match(path, protected) or (f["status"] == "renamed" and _match(f["old"], protected)):
             if f["status"] == "deleted":

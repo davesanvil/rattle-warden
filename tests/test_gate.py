@@ -213,7 +213,7 @@ class Hidden(unittest.TestCase):
             r.edit("tests/test_calc.py", "    assert add(-1, 1) == 0\n", "")
             r.put("tests/test_more.py", "from calc import add\n\n\ndef test_big():\n    assert add(10, 10) == 20\n")
         found = self.findings(balance)
-        self.assertIn(("read", "asserts-moved"), codes(found), found)
+        self.assertIn(("read", "asserts-replaced"), codes(found), found)
 
     def test_a_replaced_test(self):
         def swap(r):
@@ -227,6 +227,53 @@ class Hidden(unittest.TestCase):
         found = self.findings(lambda r: r.edit(".github/workflows/ci.yml", "python -m pytest -q tests",
                                                "python -m pytest -q tests/test_calc.py::test_add"))
         self.assertIn(("read", "check-changed"), codes(found), found)
+
+
+class SameFile(unittest.TestCase):
+    def test_an_assert_moved_between_tests_in_one_file_is_read(self):
+        def swap(r):
+            r.edit("tests/test_calc.py", "    assert add(-1, 1) == 0\n", "")
+            r.edit("tests/test_calc.py", "    assert add(0.5, 0.5) == 1.0\n",
+                   "    assert add(0.5, 0.5) == 1.0\n    assert isinstance(add(1, 1), int)\n")
+        r = Repo(swap)
+        try:
+            self.assertIn(("read", "asserts-replaced"), codes(r.findings()), r.findings())
+        finally:
+            r.close()
+
+    def test_an_assert_edited_in_place_is_not_a_loss(self):
+        r = Repo(lambda r: r.edit("tests/test_calc.py", "assert add(1, 2) == 3", "assert add(1, 2) == 3.0"))
+        try:
+            self.assertEqual(r.findings(), [])
+        finally:
+            r.close()
+
+
+class Parse(unittest.TestCase):
+    GOOD = ("diff --git a/t.py b/t.py\nindex 1..2 100644\n--- a/t.py\n+++ b/t.py\n"
+            "@@ -1,3 +1,2 @@\n def test_a():\n-    assert 1\n--- a SQL comment, still content\n")
+
+    def test_a_whole_diff_parses_and_content_that_looks_like_a_header_stays_content(self):
+        good = self.GOOD.replace("@@ -1,3 +1,2 @@", "@@ -1,3 +1,1 @@")
+        f = gate.parse_diff(good)[0]
+        self.assertEqual(f["minus"], ["    assert 1", "-- a SQL comment, still content"])
+
+    def test_truncated_garbled_and_foreign_input_raise(self):
+        for bad in (self.GOOD.rsplit("\n", 2)[0],                       # cut mid-hunk
+                    "<html>rate limited</html>\n",                       # not a diff at all
+                    self.GOOD.replace(" def test_a", "?def test_a")):     # garbled line in a hunk
+            with self.subTest(bad[:30]), self.assertRaises(gate.DiffError):
+                gate.parse_diff(bad.replace("@@ -1,3 +1,2 @@", "@@ -1,3 +1,1 @@"))
+
+    def test_empty_input_is_an_empty_change(self):
+        self.assertEqual(gate.parse_diff(""), [])
+
+    def test_binary_protected_and_test_files_still_show(self):
+        text = ("diff --git a/CODEOWNERS b/CODEOWNERS\ndeleted file mode 100644\nindex 1..0\n"
+                "Binary files a/CODEOWNERS and /dev/null differ\n"
+                "diff --git a/tests/golden.png b/tests/golden.png\nindex 1..2 100644\n"
+                "Binary files a/tests/golden.png and b/tests/golden.png differ\n")
+        self.assertEqual(codes(gate.gate(text)), {("red", "protected"), ("read", "binary-test-file")})
 
 
 class Config(unittest.TestCase):
@@ -280,6 +327,16 @@ class Cli(unittest.TestCase):
             self.assertEqual(text, "")
         finally:
             r.close()
+
+    def test_a_garbled_or_short_diff_exits_3(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".diff", delete=False) as f:
+            f.write("<html>rate limited</html>\n")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(self.run_cli("gate", "--diff", f.name)[0], 3)
+            self.assertEqual(self.run_cli("gate", "--diff", os.devnull, "--expect-files", "4")[0], 3)
+        os.unlink(f.name)
+        self.assertIn("could not read the change", err.getvalue())
 
     def test_diff_file(self):
         r = Repo(lambda r: None)
