@@ -40,7 +40,9 @@ end, AnTT, the build and caches, the x86/Linux model). The warden shows exactly 
 
 ## If you review the change
 
-1. Run the same two commands yourself. Don't trust the author's paste.
+1. Run the same two commands yourself. Don't trust the author's paste. `diff` only reads files; `verdict`
+   builds the change, which runs its code, so run it only inside the toolchain container
+   (`toolchain/rattle-toolchain.sh`) or another sandbox, never with credentials mounted.
 2. Read every RED and READ item, with its before and after. SKIP items are checked by AnTT; read them
    only if you doubt the trusted base.
 3. A READ that changes a clause is a semantic question the warden can't answer: is the new

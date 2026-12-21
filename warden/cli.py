@@ -16,8 +16,28 @@ GATE_TITLES = {"red": "RED: a passing check would mean less", "read": "READ: wha
                "skip": "SKIP: a check got stricter"}
 
 
+def _text(s):
+    """Text from the change, safe as Markdown prose: one line, no HTML, no links, no code spans."""
+    s = re.sub(r"[\r\n]+", " ", str(s)).replace("`", "'")
+    s = s.replace("\\", "\\\\").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return s.replace("[", "\\[").replace("]", "\\]")
+
+
+def _code(s):
+    """Text from the change inside a `code span`: literal there, so only what could end the span or the line goes."""
+    return str(s).replace("`", "'").replace("\r", "\\r").replace("\n", "\\n")
+
+
+def _fenced(text, indent="    "):
+    """A fenced block longer than any backtick run inside it, so no line of the change can close it."""
+    fence = "`" * max(3, max((len(r) for r in re.findall(r"`+", text)), default=0) + 1)
+    return [indent + fence, *(indent + l for l in text.splitlines()), indent + fence]
+
+
 def _markdown(result, limit_skip=8, titles=TITLES):
-    lines = ["# Warden %s: %s -> %s" % (result.get("kind", "review"), result["base"], result["head"]), ""]
+    # Everything from the change (paths, messages, before/after, even base and head) is escaped: this goes
+    # into a job summary that a reviewer trusts, and a change must not be able to write its own verdict there.
+    lines = ["# Warden %s: %s -> %s" % (result.get("kind", "review"), _text(result["base"]), _text(result["head"])), ""]
     counts = {lvl: [f for f in result["findings"] if f["level"] == lvl] for lvl in ("red", "read", "skip")}
     lines.append("%d red, %d to read, %d to skip, across %d changed files." % (
         len(counts["red"]), len(counts["read"]), len(counts["skip"]), result["changed_files"]))
@@ -28,14 +48,12 @@ def _markdown(result, limit_skip=8, titles=TITLES):
         lines += ["", "## " + titles[lvl], ""]
         shown = items if lvl != "skip" else items[:limit_skip]
         for f in shown:
-            # Paths come from the change itself; no backtick may close the code span early.
-            at = ("%s:%s" % (f["path"], f["line"]) if f.get("line") else f["path"]).replace("`", "'")
-            # Messages can quote the change; keep them on one line and out of Markdown's way.
-            msg = re.sub(r"[`\r\n]", "'", f["message"])
-            lines.append("- `%s` %s" % (at, msg if len(msg) <= 300 else msg[:297] + "..."))
+            at = _code("%s:%s" % (f["path"], f["line"]) if f.get("line") else f["path"])
+            msg = f["message"] if len(f["message"]) <= 300 else f["message"][:297] + "..."
+            lines.append("- `%s` %s" % (at, _text(msg)))
             for tag in ("before", "after"):
                 if f.get(tag):
-                    lines += ["  - %s:" % tag, "", "    ```", *("    " + l for l in f[tag].splitlines()), "    ```"]
+                    lines += ["  - %s:" % tag, ""] + _fenced(f[tag])
         if len(items) > len(shown):
             lines.append("- ... and %d more" % (len(items) - len(shown)))
     if not result["findings"]:
@@ -95,7 +113,15 @@ def main(argv=None):
             base, head = source.open_tree(a.base, a.git), source.open_tree(a.head, a.git)
         else:
             base, head = source.Empty(), source.open_tree(a.tree)
-        result = review.review(base, head)
+        try:
+            # Resolve both refs up front: a review that can't read a side has not passed it.
+            for tree in (base, head):
+                if isinstance(tree, source.GitCommit):
+                    tree.sha()
+            result = review.review(base, head)
+        except (OSError, ValueError, subprocess.CalledProcessError) as e:
+            sys.stderr.write("warden %s could not read the trees: %s\n" % (a.cmd, e))
+            return 3
         sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n" if a.json else _markdown(result))
         if a.cmd == "surface":
             return 0
@@ -143,7 +169,11 @@ def main(argv=None):
     command = a.command[1:] if a.command[:1] == ["--"] else a.command
     if not command:
         p.error("verdict runs the build itself: warden verdict -- bazel build //pkg:name")
-    code, announced = verdict.run(command, a.root)
-    v = verdict.label(code, command, a.root, a.bazel_bin, a.target, announced)
+    if verdict.wrappers(a.root):
+        # Don't run it at all: bazel and bazelisk would execute the checkout's wrapper in Bazel's place.
+        v = verdict.label(0, command, a.root, a.bazel_bin, a.target, [])
+    else:
+        code, announced = verdict.run(command, a.root)
+        v = verdict.label(code, command, a.root, a.bazel_bin, a.target, announced)
     sys.stdout.write(json.dumps(v, indent=2) + "\n" if a.json else _verdict_text(v))
     return 0 if v["label"] in ("proved", "proved-with-axioms", "library-checked") else 1

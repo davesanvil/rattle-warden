@@ -11,7 +11,7 @@ skip: checked by AnTT when the build passes (proofs, code behind an unchanged co
 import difflib
 import posixpath
 
-from . import rattle
+from . import rattle, source
 
 RED, READ, SKIP = "red", "read", "skip"
 LEVELS = {RED: 2, READ: 1, SKIP: 0}
@@ -77,8 +77,7 @@ class Side:
 
     def rt(self, path):
         if path not in self._rt:
-            self._rt[path] = rattle.parse_rt(self.text(path), path) if path in self.files else \
-                {"crate_attrs": [], "functions": [], "ghosts": [], "items": [], "warnings": []}
+            self._rt[path] = rattle.parse_rt(self.text(path) if path in self.files else "", path)
         return self._rt[path]
 
     def build(self, crate):
@@ -111,9 +110,8 @@ class Side:
                 v = kw.get(key)
                 if isinstance(v, (list, tuple)):
                     unproved.update(x for x in v if isinstance(x, str))
-        on_build = [r for r in rules if r["kwargs"].get("proved", True) is not False
-                    and r["kwargs"].get("proves_on_build", True) is not False]
-        if not on_build and all(r["kwargs"].get("proved", True) is False for r in rules):
+        on_build = [r for r in rules if not _off(r["kwargs"], "proved") and not _off(r["kwargs"], "proves_on_build")]
+        if not on_build and all(_off(r["kwargs"], "proved") for r in rules):
             return False, unproved
         # Targets that differ (one proved, a sibling unproved or deferred) leave a file's coverage unknown.
         return (True if len(on_build) == len(rules) else None), unproved
@@ -124,6 +122,12 @@ CRATE_RULES = ("rattle_library", "rattle_binary")
 
 def _computed(v):
     return isinstance(v, dict) and "expr" in v
+
+
+def _off(kwargs, key):
+    """A proof switch is on only when unset or literally True; 0, None, "" or a string all count as off."""
+    v = kwargs.get(key, True)
+    return v is not True and not _computed(v)
 
 
 def _by_coverage(covered, path, where, line, skip_code, skip_msg):
@@ -283,6 +287,9 @@ def _review_rt(path, base, head, covered):
     old, new = base.rt(path), head.rt(path)
     for w in new["warnings"]:
         out.append(finding(READ, "unread", path, w + "; review that part by hand"))
+    for e in new["errors"]:
+        # Fail closed: an unread block can hold any contract.
+        out.append(finding(RED, "unread", path, e + "; it may hide a weaker contract"))
     if old["crate_attrs"] != new["crate_attrs"]:
         lost = set(old["crate_attrs"]) - set(new["crate_attrs"])
         gained = set(new["crate_attrs"]) - set(old["crate_attrs"])
@@ -309,7 +316,18 @@ def _review_rt(path, base, head, covered):
     news = {f["id"]: f for f in new["functions"]}
     for fid in sorted(set(olds) | set(news), key=lambda k: (news.get(k) or olds.get(k))["line"]):
         out.extend(_review_fn(path, olds.get(fid), news.get(fid), covered))
+    oo, no = _texts(old["other"]), _texts(new["other"])
+    if oo != no:
+        # use, mod declarations, macro_rules! and attributes on blocks can change what a contract names or means.
+        out.append(finding(READ, "outside", path, "use, mod, macro or block attributes changed; contracts may now mean "
+                           "something else", None, "\n".join(sorted(oo - no)) or None, "\n".join(sorted(no - oo)) or None))
+    elif not out and old.get("lines") != new.get("lines"):
+        out.append(finding(READ, "outside", path, "changed outside what the warden reads; review the file by hand"))
     return out
+
+
+def _texts(other):
+    return {"%s: %s" % (o["context"], o["text"]) if o["context"] else o["text"] for o in other}
 
 
 def _text_diff(old, new, limit=60):
@@ -343,15 +361,18 @@ def _value(kwargs, key):
 def _review_build(path, base, head):
     out = []
     crate = posixpath.dirname(path)
+    empty = {"rules": {}, "bindings": {}, "warnings": []}
     try:
-        old = rattle.parse_build(base.text(path), path)["rules"] if path in base.files else {}
-        new_parsed = rattle.parse_build(head.text(path), path) if path in head.files else {"rules": {}, "warnings": []}
-    except Exception as e:  # a reader bug must not hide a build change
-        return [finding(READ, "unread", path, "could not read this BUILD file (%s); review it by hand" % e)]
-    new = new_parsed["rules"]
+        old_parsed = rattle.parse_build(base.text(path), path) if path in base.files else empty
+        new_parsed = rattle.parse_build(head.text(path), path) if path in head.files else empty
+    except Exception as e:  # a reader bug must not hide a build change; fail closed
+        return [finding(RED, "unread", path, "could not read this BUILD file (%s: %s); it may turn proofs off" %
+                        (type(e).__name__, e))]
+    old, new = old_parsed["rules"], new_parsed["rules"]
     if new_parsed["warnings"]:
         # Fail closed: a rule we can't read may be the one that turns proofs off.
         return [finding(RED, "unread", path, w + "; it may turn proofs off") for w in new_parsed["warnings"]]
+    out.extend(_review_bindings(path, old_parsed, new_parsed))
     for key in sorted(set(old) | set(new)):
         o, n = old.get(key), new.get(key)
         ok, nk = (o or {}).get("kwargs", {}), (n or {}).get("kwargs", {})
@@ -361,10 +382,12 @@ def _review_build(path, base, head):
         if o and not n:
             out.append(finding(READ, "rule-removed", path, "%s removed" % key, line))
             continue
-        if _value(nk, "proved") is False and _value(ok, "proved") is not False:
-            out.append(finding(RED, "proved-false", path, "%s: proved = False; its proofs and those below it are skipped" % key, line))
-        if _value(nk, "proves_on_build") is False and _value(ok, "proves_on_build") is not False:
-            out.append(finding(RED, "proves-on-build", path, "%s: proves_on_build = False; a build no longer checks its proofs" % key, line))
+        if _off(nk, "proved") and not _off(ok, "proved"):
+            out.append(finding(RED, "proved-false", path, "%s: proved = %r; its proofs and those below it are skipped" %
+                               (key, nk.get("proved")), line))
+        if _off(nk, "proves_on_build") and not _off(ok, "proves_on_build"):
+            out.append(finding(RED, "proves-on-build", path, "%s: proves_on_build = %r; a build no longer checks its proofs" %
+                               (key, nk.get("proves_on_build")), line))
         for kw, why in (("unproved", "modules left out of its theorem"), ("unproved_tests", "test modules left unproved"),
                         ("axioms", "axioms its proofs may use")):
             ov, nv = _value(ok, kw) or [], _value(nk, kw) or []
@@ -390,6 +413,47 @@ def _review_build(path, base, head):
                 out.append(finding(READ, "computed", path, "%s: %s is computed (%s); check what it evaluates to" %
                                    (key, "**" if kw == "**" else kw, nv["expr"]), line))
     return out
+
+
+OFFICIAL_RULES = ("@rattle//bazel:rules.bzl", "@@rattle//bazel:rules.bzl")
+
+
+def _review_bindings(path, old, new):
+    """Where each loaded or assigned name comes from. A rule that now comes from somewhere else is RED."""
+    out = []
+    called = {r["func"] for p in (old, new) for r in p["rules"].values()}
+    ob, nb = old["bindings"], new["bindings"]
+    for name in sorted(set(ob) | set(nb)):
+        o, n = ob.get(name), nb.get(name)
+        if o == n:
+            continue
+        rule = name.startswith("rattle_") or name in called
+        official = n in ["%s %s" % (label, name) for label in OFFICIAL_RULES]
+        if n is not None and rule and not (o is None and official):
+            out.append(finding(RED, "load", path, "%s now comes from %s; that code defines what the rule proves" % (name, n),
+                               None, o, n))
+        else:
+            out.append(finding(READ, "load", path, "%s: load() or assignment changed" % name, None, o, n))
+    return out
+
+
+def _review_control(path, base, head):
+    """Files that decide which Bazel runs, which sources it sees, or what native code links in."""
+    name = path.rsplit("/", 1)[-1]
+    new = head.text(path)
+    diff = _text_diff(base.text(path), new)
+    if name == ".bazeliskrc" or path == "tools/bazel" or path.endswith("/tools/bazel"):
+        return [finding(RED, "build-control", path, "decides which program runs as Bazel (bazelisk and bazel run "
+                        "tools/bazel; .bazeliskrc picks the binary); nothing it builds can be trusted", None, None, diff)]
+    if name == ".bazelversion" and "/" in new:
+        return [finding(RED, "build-control", path, "names a Bazel fork for bazelisk to download and run", None, None, diff)]
+    if name.endswith(source.NATIVE):
+        why = "native source changed; foreign code is assumed by the proofs, not proved"
+    elif name.endswith(".patch"):
+        why = "patch changed; it rewrites a dependency before it builds"
+    else:
+        why = "Bazel control file changed; it decides which Bazel, sources or dependencies a build uses"
+    return [finding(READ, "build-control", path, why, None, None, diff)]
 
 
 def _review_config(path, base, head):
@@ -418,8 +482,12 @@ def review(base_tree, head_tree):
         try:
             if name in ("BUILD.bazel", "BUILD"):
                 findings.extend(_review_build(path, base, head))
-            elif name in ("MODULE.bazel", ".bazelrc", "user.bazelrc") or name.endswith((".bazelrc", ".bzl")):
+            elif name == "MODULE.bazel" or "bazelrc" in name or name.endswith(".bzl"):
                 findings.extend(_review_config(path, base, head))
+            elif source.control(path):
+                findings.extend(_review_control(path, base, head))
+            elif not path.endswith((".antt", ".rt", ".rs")):
+                findings.append(finding(READ, "changed", path, "changed; review it by hand"))
             else:
                 side = head if path in head.files else base
                 crate = _crate_dir(path, side.files)
@@ -434,8 +502,8 @@ def review(base_tree, head_tree):
                     else:
                         findings.append(_by_coverage(covered, path, "Rust-dialect file", None, "rust-dialect",
                                                      "changed; proved memory safe only"))
-        except Exception as e:  # never let one bad file hide the rest
-            findings.append(finding(READ, "unread", path, "could not review this file (%s: %s); review it by hand" % (type(e).__name__, e)))
+        except Exception as e:  # never let one bad file hide the rest, and never pass what wasn't read
+            findings.append(finding(RED, "unread", path, "could not review this file (%s: %s); review it by hand" % (type(e).__name__, e)))
     findings = _match_moves(findings, head)
     for f in findings:
         f.pop("_fn", None)

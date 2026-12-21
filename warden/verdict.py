@@ -13,6 +13,7 @@ prove nothing; rattle_join and rattle_exports have no verdict; axioms are in the
 and in NAME.verdict.axioms.
 """
 
+import ast
 import os
 import re
 import subprocess
@@ -32,15 +33,75 @@ def _split(label):
 
 
 def _rule(root, pkg, name):
+    """The rule named name in pkg, with "source": where its function was loaded from (None if not loaded)."""
     for build in ("BUILD.bazel", "BUILD"):
         path = os.path.join(root, pkg, build)
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
-                rules = rattle.parse_build(f.read(), path)["rules"]
-            for r in rules.values():
+                parsed = rattle.parse_build(f.read(), path)
+            for r in parsed["rules"].values():
                 if r["kwargs"].get("name") == name:
-                    return r
+                    return dict(r, source=parsed["bindings"].get(r["func"]))
     return None
+
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _module_name(root):
+    """The `name` keyword of MODULE.bazel's module() call, whatever its quotes or keyword order."""
+    try:
+        tree = ast.parse(_read(os.path.join(root, "MODULE.bazel")) or "")
+    except (SyntaxError, RecursionError, MemoryError, ValueError):
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "module":
+            for k in node.keywords:
+                if k.arg == "name" and isinstance(k.value, ast.Constant):
+                    return k.value.value
+    return None
+
+
+def _remaps_rattle(root):
+    """Why @rattle may not be upstream's Rattle in this module, or None. Reads MODULE.bazel and WORKSPACE files."""
+    for name in ("MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel", "WORKSPACE.bzlmod"):
+        text = _read(os.path.join(root, name))
+        if text is None:
+            continue
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, RecursionError, MemoryError, ValueError):
+            return "%s can't be read" % name
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = ast.unparse(node.func).rsplit(".", 1)[-1]
+            args = {k.arg: k.value.value for k in node.keywords if k.arg and isinstance(k.value, ast.Constant)}
+            consts = [a.value for a in node.args if isinstance(a, ast.Constant)] + list(args.values())
+            if func == "include":
+                return "%s includes another file" % name
+            if func.endswith("_override") and "rattle" in consts:
+                return "%s overrides where rattle comes from (%s)" % (name, func)
+            if func == "bazel_dep" and args.get("repo_name") == "rattle" and args.get("name") != "rattle":
+                return "%s maps @rattle to module %s" % (name, args.get("name"))
+            if func == "use_repo" and "rattle" in [k.arg for k in node.keywords] + consts:
+                return "%s defines @rattle from an extension" % name
+            if func not in ("module", "bazel_dep") and args.get("name") == "rattle":
+                return "%s defines a repository named rattle (%s)" % (name, func)
+    return None
+
+
+def wrappers(root):
+    """Files that make bazel or bazelisk run something other than Bazel. Checked before the build runs."""
+    found = [p for p in ("tools/bazel", ".bazeliskrc") if os.path.lexists(os.path.join(root, p))]
+    if "/" in (_read(os.path.join(root, ".bazelversion")) or ""):
+        found.append(".bazelversion (names a fork)")
+    return found
 
 
 ANNOUNCE_HEADS = ("INFO: Reading rc options", "INFO: Options provided by the client", "INFO: Reading 'startup' options",
@@ -67,7 +128,13 @@ def label(exit_code, command, root=".", bazel_bin=None, target=None, announced=N
         return out
     if not command or os.path.basename(command[0]) not in ("bazel", "bazelisk") or "build" not in command[1:]:
         return _no(out, "the warden only labels a `bazel build` that it ran itself")
+    found = wrappers(root)
+    if found:
+        return _no(out, "these files can replace Bazel with another program, so the build proves nothing: " + ", ".join(found))
     args = command[command.index("build") + 1:]
+    if "--" in args:
+        # After `--`, `-//pkg:name` takes a target back out, so the one named may never have been built.
+        return _no(out, "build exactly one target, with no `--` and nothing excluded, to get a label")
     targets = [a for a in args if not a.startswith("-")]
     skipping = [a for a in args if rattle.BAZELRC_RED.search(a) or a in ("--noannounce_rc",) or a.startswith("--ui_event_filters")]
     if skipping:
@@ -98,17 +165,30 @@ def label(exit_code, command, root=".", bazel_bin=None, target=None, announced=N
         return _no(out, "no rule named %s in %s, so its proof settings are unknown" % (name, pkg or "the root package"))
     if rule["func"] not in PROVING_RULES:
         return _no(out, "%s is a %s; the warden labels only rattle_library and rattle_binary" % (name, rule["func"]))
+    # The rule must be upstream's: a fork's rules.bzl decides for itself what "proved" means.
+    official = ["@rattle//bazel:rules.bzl", "@@rattle//bazel:rules.bzl"]
+    own = _module_name(root) == "rattle"
+    if own:
+        official += ["//bazel:rules.bzl", "@//bazel:rules.bzl"]
+    if rule["source"] not in ["%s %s" % (label, rule["func"]) for label in official]:
+        return _no(out, "%s is not loaded from @rattle//bazel:rules.bzl, so its proof settings may mean anything" % rule["func"])
+    remapped = _remaps_rattle(root)
+    if remapped:
+        return _no(out, remapped + ", so @rattle//bazel:rules.bzl may not be upstream's")
+    if own:
+        out["notes"].append("this module is rattle itself: the rules come from its own bazel/rules.bzl; review changes to it")
     kwargs = rule["kwargs"]
     computed = [k for k in ("proved", "proves_on_build", "unproved", "unproved_tests", "axioms", "**")
                 if isinstance(kwargs.get(k), dict) and "expr" in kwargs[k]]
     if computed:
         return _no(out, "settings computed at load time can't be read: " + ", ".join(computed))
-    if kwargs.get("proved", True) is False:
+    # Only a literal True (or no setting) turns a proof on; 0, None or "" count as off.
+    if kwargs.get("proved", True) is not True:
         out["label"] = "unproved"
-        out["notes"].append("the rule says proved = False; nothing is guaranteed, even for safe code")
+        out["notes"].append("the rule says proved = %r; nothing is guaranteed, even for safe code" % kwargs.get("proved"))
         return out
-    if kwargs.get("proves_on_build", True) is False:
-        return _no(out, "proves_on_build = False; a build alone does not check its proofs")
+    if kwargs.get("proves_on_build", True) is not True:
+        return _no(out, "proves_on_build = %r; a build alone does not check its proofs" % kwargs.get("proves_on_build"))
     for key in ("unproved", "unproved_tests"):
         v = kwargs.get(key)
         if isinstance(v, (list, tuple)):
@@ -118,12 +198,22 @@ def label(exit_code, command, root=".", bazel_bin=None, target=None, announced=N
     # rules.bzl declares NAME.verdict.axioms only for a binary that lists axioms or calls foreign code.
     # Only then is the file an output of this build, kept current by its exit status; any other copy is stale.
     if rule["func"] == "rattle_binary" and (axioms or foreign):
+        if not bazel_bin:
+            # Bazel makes bazel-bin a link into its output base, outside the module. A folder, or a link that stays
+            # inside the checkout, came with the change and may hold an empty axioms file.
+            link = os.path.join(root, "bazel-bin")
+            inside = os.path.relpath(os.path.realpath(link), os.path.realpath(root))
+            if not os.path.islink(link) or not (inside == ".." or inside.startswith("../")):
+                return _no(out, "bazel-bin is not Bazel's link to its output folder, so its axioms file can't be trusted")
         listed = os.path.join(bazel_bin or os.path.join(root, "bazel-bin"), pkg, name + ".verdict.axioms")
         if not os.path.exists(listed):
             return _no(out, "the build declares %s but it isn't there" % os.path.relpath(listed, root))
         with open(listed, encoding="utf-8", errors="replace") as f:
             axioms.extend(l.strip() for l in f if l.strip())
         out["notes"].append("read %s" % os.path.relpath(listed, root))
+    if foreign:
+        # The foreign contracts are assumptions whatever the axioms file lists, so this is never plain `proved`.
+        axioms.extend("foreign contracts (%s)" % k for k in ("cc_deps", "rust_deps") if k in kwargs)
     out["axioms"] = sorted(set(axioms))
     if foreign:
         out["notes"].append("calls foreign code: the verdict is conditional on the foreign contracts")
@@ -159,8 +249,9 @@ def run(command, root="."):
     """
     announced, in_block = [], False
     try:
+        # BAZELISK_SKIP_WRAPPER: bazelisk must not run a tools/bazel wrapper from the checkout in Bazel's place.
         proc = subprocess.Popen(with_announce(command), cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, errors="replace")
+                                text=True, errors="replace", env=dict(os.environ, BAZELISK_SKIP_WRAPPER="1"))
     except FileNotFoundError:
         print("warden: command not found: %s" % command[0], file=sys.stderr)
         return 127, []

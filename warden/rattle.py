@@ -154,12 +154,20 @@ MOD_HEAD = re.compile(r"(?P<vis>pub(?:\s*\([^)]*\))?\s+)?mod\s+(?P<name>[A-Za-z_
 GHOST_BLOCK = re.compile(r"ghost\s*\{")
 ITEM_HEAD = re.compile(r"(?P<vis>pub(?:\s*\([^)]*\))?\s+)?(?P<kind>struct|enum|union|const|static|type)\s+(?:mut\s+)?(?P<name>[^\W\d]\w*)")
 MACRO_RULES = re.compile(r"macro_rules!\s*[A-Za-z_][A-Za-z0-9_]*\s*")
+# Deeper nesting than any real crate; past it a block is reported (as an error, so RED) and skipped, not recursed into.
+MAX_DEPTH = 64
 
 
 def parse_rt(text, path=""):
-    """Return {"crate_attrs": [...], "functions": [...], "ghosts": [...], "warnings": [...]} for one .rt file."""
+    """Return {"crate_attrs", "functions", "ghosts", "items", "other", "lines", "warnings", "errors"} for one .rt file.
+
+    other keeps what the reader doesn't model (use, mod declarations, macro_rules!, macro calls, attributes on
+    mod/impl/trait/extern), so a change there still shows. lines fingerprints the comment-free text as a sorted
+    multiset of lines, a last net for anything else: reordering is quiet, any edited line is not.
+    """
     nc, st = _mask(text)
-    out = {"crate_attrs": [], "functions": [], "ghosts": [], "items": [], "warnings": []}
+    out = {"crate_attrs": [], "functions": [], "ghosts": [], "items": [], "other": [], "warnings": [], "errors": []}
+    out["lines"] = hashlib.sha256("\n".join(sorted(filter(None, (_norm(l) for l in nc.splitlines())))).encode()).hexdigest()
     seen = {}
 
     def line_of(i):
@@ -245,6 +253,20 @@ def parse_rt(text, path=""):
         })
         return j
 
+    def other(ctx, attrs, text):
+        out["other"].append({"context": " / ".join(ctx["labels"]),
+                             "text": " ".join(["#[%s]" % a for a in attrs] + [_norm(text)])})
+
+    def nest(i, close, start, ctx, sub, attrs, head):
+        """Read a block's items one level down, unless that is deeper than MAX_DEPTH."""
+        depth = ctx.get("depth", 0) + 1
+        if depth > MAX_DEPTH:
+            out["errors"].append("%s:%d: nested more than %d levels deep; not read" % (path, line_of(i), MAX_DEPTH))
+            return
+        if attrs:
+            other(ctx, attrs, head)
+        items(start, close - 1, dict(sub, depth=depth))
+
     def items(i, end, ctx):
         attrs = []
         while True:
@@ -272,7 +294,7 @@ def parse_rt(text, path=""):
                 abi = _norm(nc[m.start("abi") - 1:m.end("abi") + 1]).strip('"') or m.group("abi").strip()
                 close = _balanced(st, m.end() - 1, "{", "}")
                 sub = dict(ctx, abi=abi, labels=ctx["labels"] + ['extern "%s"' % abi])
-                items(m.end(), close - 1, sub)
+                nest(i, close, m.end(), ctx, sub, attrs, nc[m.start():m.end() - 1])
                 i, attrs = close, []
                 continue
             m = TRAIT_HEAD.match(st, i)
@@ -282,9 +304,10 @@ def parse_rt(text, path=""):
                     close = _balanced(st, j, "{", "}")
                     pub = (m.group("vis") or "").strip() == "pub"
                     sub = dict(ctx, path=ctx["path"] + [m.group("name")], labels=ctx["labels"] + ["trait " + m.group("name")], pub_trait=pub)
-                    items(j + 1, close - 1, sub)
+                    nest(i, close, j + 1, ctx, sub, attrs, nc[m.start():j])
                     i = close
                 else:
+                    other(ctx, attrs, nc[m.start():j + 1])
                     i = j + 1
                 attrs = []
                 continue
@@ -296,18 +319,21 @@ def parse_rt(text, path=""):
                     close = _balanced(st, j, "{", "}")
                     sub = dict(ctx, path=ctx["path"] + ["<" + head + ">"], labels=ctx["labels"] + [head],
                                trait_impl=" for " in head, pub_trait=False)
-                    items(j + 1, close - 1, sub)
+                    nest(i, close, j + 1, ctx, sub, attrs, head)
                     i = close
                 else:
+                    other(ctx, attrs, nc[m.start():j + 1])
                     i = j + 1
                 attrs = []
                 continue
             m = MOD_HEAD.match(st, i)
             if m:
+                # A module declaration says what is in the crate at all, so it is kept whatever its attributes.
+                other(ctx, attrs, nc[m.start():m.end()])
                 if m.group("end") == "{":
                     close = _balanced(st, m.end() - 1, "{", "}")
                     sub = dict(ctx, path=ctx["path"] + [m.group("name")], labels=ctx["labels"] + ["mod " + m.group("name")])
-                    items(m.end(), close - 1, sub)
+                    nest(i, close, m.end(), ctx, sub, [], "")
                     i = close
                 else:
                     i = m.end()
@@ -326,8 +352,9 @@ def parse_rt(text, path=""):
             if m:
                 j = m.end()
                 pair = {"{": "}", "(": ")", "[": "]"}.get(st[j:j + 1])
-                i = _balanced(st, j, st[j], pair) if pair else j + 1
-                attrs = []
+                k = _balanced(st, j, st[j], pair) if pair else j + 1
+                other(ctx, attrs, nc[m.start():k])  # a macro body can expand to contracts
+                i, attrs = k, []
                 continue
             # Any other item: a use, struct, enum, const, type or macro call. Skip to its end.
             j = _scan_until(st, i, stop_chars="{;")
@@ -342,6 +369,8 @@ def parse_rt(text, path=""):
                 key = "::".join(ctx["path"] + ["%s %s" % (m.group("kind"), m.group("name"))])
                 out["items"].append({"id": key, "public": (m.group("vis") or "").strip() == "pub",
                                      "text": _norm(nc[i:j]), "attrs": sorted(attrs), "line": line_of(i)})
+            else:
+                other(ctx, attrs, nc[i:j])  # use, a macro call, or anything this reader doesn't know
             i, attrs = max(j, i + 1), []
 
     items(0, len(st), {"path": [], "labels": []})
@@ -374,17 +403,40 @@ def _literal(node):
 
 
 def parse_build(text, path=""):
-    """Return {"rules": {key: {...}}, "warnings": [...]} for a BUILD.bazel file.
+    """Return {"rules": {key: {...}}, "bindings": {name: source}, "warnings": [...]} for a BUILD.bazel file.
 
     Every call with keyword arguments is kept, not just rattle_* ones, since macros such as a
-    test helper can pass `proved`, `axioms` or `cc_deps` straight through.
+    test helper can pass `proved`, `axioms` or `cc_deps` straight through. bindings says where each
+    name a load() or an assignment brings in comes from, so `rattle_library` from a fork shows.
     """
-    out = {"rules": {}, "warnings": []}
+    try:
+        return _parse_build(text, path)
+    except (RecursionError, MemoryError) as e:
+        # Deeply nested input: say so, so the caller fails closed instead of treating it as readable.
+        return {"rules": {}, "bindings": {}, "warnings": ["%s: too deeply nested to read (%s)" % (path, type(e).__name__)]}
+
+
+def _parse_build(text, path):
+    out = {"rules": {}, "bindings": {}, "warnings": []}
     try:
         tree = ast.parse(text)
     except SyntaxError as e:
         out["warnings"].append("%s: could not parse BUILD file (%s); review it by hand" % (path, e.msg))
         return out
+    for stmt in tree.body:
+        call = stmt.value if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) else None
+        if call and ast.unparse(call.func) == "load" and call.args and isinstance(call.args[0], ast.Constant):
+            label = str(call.args[0].value)
+            for a in call.args[1:]:
+                if isinstance(a, ast.Constant):
+                    out["bindings"][str(a.value)] = "%s %s" % (label, a.value)
+            for k in call.keywords:
+                if k.arg and isinstance(k.value, ast.Constant):
+                    out["bindings"][k.arg] = "%s %s" % (label, k.value.value)
+        elif isinstance(stmt, ast.Assign):
+            for t in stmt.targets:
+                if isinstance(t, ast.Name):
+                    out["bindings"][t.id] = "= " + ast.unparse(stmt.value)
     # Module-level constants, so `NO = False` then `proved = NO` reads as False, not as a name.
     env = {}
     for stmt in tree.body:
@@ -424,11 +476,20 @@ def parse_build(text, path=""):
 
 # Caches and executors that could hand back forged results, a swapped compiler, and flags that skip the
 # validation actions that carry proofs (rules.bzl: "nor does building a library with --output_groups=code").
-BAZELRC_RED = re.compile(r"(disk_cache|remote_cache|remote_executor|//bazel:rattle\b|@rattle//bazel:rattle\b|checked=off"
-                         r"|norun_validations|run_validations(=|\s+)(false|0|no)\b|output_groups|\bnobuild\b)")
+# Also: options that build nothing yet exit 0 (--build=false, --check_up_to_date, --build_tests_only), options that
+# swap where Rattle, its toolchain or a package comes from (override_module/repository, registry, extra_toolchains,
+# package_path, MODULE.bazel overrides), and an output base that a checkout could supply.
+BAZELRC_RED = re.compile(r"(disk_cache|remote_cache|remote_executor|remote_downloader|//bazel:rattle\b|@rattle//bazel:rattle\b"
+                         r"|checked=off|norun_validations|run_validations(=|\s+)(false|0|no)\b"
+                         r"|noexperimental_run_validations|output_groups|\bnobuild\b|--build(=|\s+)(false|0|no)\b"
+                         r"|check_up_to_date|build_tests_only|target_pattern_file|deleted_packages|package_path"
+                         r"|override_(module|repository)|\bregistry\b|extra_toolchains|register_toolchains"
+                         r"|output_(base|user_root)|\b(local_path|git|archive|single_version|multiple_version)_override\b)")
 
 
-BZL_RED = re.compile(r"\b(proved|proves_on_build)\s*=\s*False\b|\b(unproved|unproved_tests|axioms|cc_deps|rust_deps)\s*=")
+# A macro that sets a proof switch to anything but True (False, 0, None, ""), in `k = v`, `"k": v` or `kw["k"] = v` form.
+BZL_RED = re.compile(r"\b(proved|proves_on_build)\b[\"']?\]?\s*[=:]\s*(False|None|0\b|\"\"|''|\[\s*\])"
+                     r"|\b(unproved|unproved_tests|axioms|cc_deps|rust_deps)\b[\"']?\]?\s*[=:]")
 
 
 def bzl_risks(text):

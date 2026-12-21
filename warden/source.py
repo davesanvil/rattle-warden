@@ -7,14 +7,26 @@ import os
 import posixpath
 import subprocess
 
-SKIP_DIRS = {".git", ".cache", "node_modules", "__pycache__"}
+# Only git's own data is skipped by name. Bazel's bazel-* output folders are symlinks, which os.walk doesn't follow.
+SKIP_DIRS = {".git", "__pycache__"}
 NAMES = {"BUILD.bazel", "BUILD", "MODULE.bazel", ".bazelrc", "user.bazelrc"}
 SUFFIXES = (".rt", ".rs", ".antt", ".bzl", ".bazelrc")
+# Files that decide which Bazel runs (tools/bazel, .bazeliskrc, .bazelversion), which sources and dependencies it
+# sees, and native code that cc_deps links in. None holds a contract, but each can change what a build proves.
+CONTROL_NAMES = {".bazeliskrc", ".bazelversion", "MODULE.bazel.lock", "WORKSPACE", "WORKSPACE.bazel", "WORKSPACE.bzlmod",
+                 ".bazelignore", "REPO.bazel"}
+NATIVE = (".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".s", ".S", ".asm")
+CONTROL_SUFFIXES = (".patch",) + NATIVE
+
+
+def control(path):
+    base = path.rsplit("/", 1)[-1]
+    return base in CONTROL_NAMES or base.endswith(CONTROL_SUFFIXES) or path == "tools/bazel" or path.endswith("/tools/bazel")
 
 
 def relevant(path):
     base = path.rsplit("/", 1)[-1]
-    return base in NAMES or base.endswith(SUFFIXES)
+    return base in NAMES or base.endswith(SUFFIXES) or "bazelrc" in base or control(path)
 
 
 class Empty:
@@ -35,29 +47,39 @@ class Folder:
         self.root = os.path.abspath(root)
         self.label = root
         self._ids = None
-        self.links = {}
+        self.links, self.broken = {}, {}
 
     def files(self):
         if self._ids is None:
-            ids, self.links = {}, {}
+            ids, self.links, self.broken = {}, {}, {}
+            real_root = os.path.realpath(self.root)
+            # os.walk doesn't follow folder links, so Bazel's bazel-* output links (copies, not sources) stay out.
             for d, dirs, names in os.walk(self.root):
-                # bazel-* are Bazel's output links; they hold copies, not sources.
-                dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not x.startswith("bazel-")]
+                dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
                 for name in names:
                     full = os.path.join(d, name)
                     rel = os.path.relpath(full, self.root).replace(os.sep, "/")
-                    if relevant(rel) and os.path.isfile(full):
+                    if not relevant(rel):
+                        continue
+                    if os.path.islink(full):
+                        target = os.path.relpath(os.path.realpath(full), real_root).replace(os.sep, "/")
+                        # As in git mode: a link out of the tree, or to nothing, is never read, only reported.
+                        if target == ".." or target.startswith("../") or not os.path.isfile(full):
+                            self.broken[rel] = "points outside the tree" if os.path.exists(full) else "points to a missing file"
+                            ids[rel] = "link:" + os.readlink(full)
+                            continue
+                        self.links[rel] = target
+                    if os.path.isfile(full):
                         # A link reads as its target, so a change to the target shows at the link too.
                         with open(full, "rb") as f:
                             ids[rel] = hashlib.sha256(f.read()).hexdigest()
-                        if os.path.islink(full):
-                            target = os.path.relpath(os.path.realpath(full), self.root).replace(os.sep, "/")
-                            if not target.startswith("../"):
-                                self.links[rel] = target
             self._ids = ids
         return self._ids
 
     def read(self, path):
+        self.files()
+        if path in self.broken:
+            raise ValueError("this link %s" % self.broken[path])
         with open(os.path.join(self.root, path), encoding="utf-8", errors="replace") as f:
             return f.read()
 
@@ -66,15 +88,27 @@ class GitCommit:
     def __init__(self, repo, ref):
         self.repo, self.ref = repo, ref
         self.label = ref
-        self._ids = None
+        self._ids = self._sha = None
         self.links, self.broken = {}, {}
 
     def _git(self, *args, data=None):
         return subprocess.run(["git", "-C", self.repo] + list(args), input=data, capture_output=True, check=True).stdout
 
+    def sha(self):
+        """The commit the ref names, resolved once. A ref that git would read as an option is refused."""
+        if self._sha is None:
+            if self.ref.startswith("-"):
+                raise ValueError("refusing a ref that starts with '-': %r" % self.ref)
+            try:
+                self._sha = self._git("rev-parse", "--verify", "--quiet", "--end-of-options",
+                                      self.ref + "^{commit}").decode().strip()
+            except subprocess.CalledProcessError:
+                raise ValueError("not a commit in %s: %r" % (self.repo, self.ref)) from None
+        return self._sha
+
     def files(self):
         if self._ids is None:
-            out = self._git("ls-tree", "-r", "-z", "--full-tree", self.ref)
+            out = self._git("ls-tree", "-r", "-z", "--full-tree", self.sha())
             blobs, linkoids = {}, {}
             for entry in out.split(b"\0"):
                 if not entry:
@@ -135,7 +169,7 @@ class GitCommit:
         if path in self.broken:
             raise ValueError("this link %s" % self.broken[path])
         path = self.links.get(path, path)
-        return self._git("show", "%s:%s" % (self.ref, path)).decode("utf-8", "replace")
+        return self._git("show", "%s:%s" % (self.sha(), path)).decode("utf-8", "replace")
 
 
 def open_tree(spec, repo=None):
