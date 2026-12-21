@@ -78,7 +78,7 @@ class Side:
     def rt(self, path):
         if path not in self._rt:
             self._rt[path] = rattle.parse_rt(self.text(path), path) if path in self.files else \
-                {"crate_attrs": [], "functions": [], "ghosts": [], "warnings": []}
+                {"crate_attrs": [], "functions": [], "ghosts": [], "items": [], "warnings": []}
         return self._rt[path]
 
     def build(self, crate):
@@ -140,9 +140,11 @@ def _review_fn(path, before, after, covered):
         level = READ if after["clauses"] else SKIP
         out.append(finding(level, "new-promise", path, "%s: new public function%s" %
                            (where, "; read its contract" if after["clauses"] else " with no contract"), line, None, _show(after)))
+        out[-1]["_fn"] = after
         return out
     if after is None:
         out.append(finding(READ, "removed", path, "%s: public function removed" % where, line, _show(before), None))
+        out[-1]["_fn"] = before
         return out
 
     # Attributes: losing #[total] or gaining #[partial] lets the function run forever or panic.
@@ -236,6 +238,18 @@ def _review_rt(path, base, head, covered):
     if old["ghosts"] != new["ghosts"]:
         out.append(finding(READ, "ghost", path, "module-level ghost block changed; contracts read these names",
                            None, "\n".join(g["body"] for g in old["ghosts"]), "\n".join(g["body"] for g in new["ghosts"])))
+    oi, ni = {x["id"]: x for x in old["items"]}, {x["id"]: x for x in new["items"]}
+    for key in sorted(set(oi) | set(ni)):
+        a, b = oi.get(key), ni.get(key)
+        if a and b and (a["text"], a["attrs"]) == (b["text"], b["attrs"]):
+            continue
+        item = b or a
+        if item["public"] or (a and a["public"]):
+            what = "added" if not a else "removed" if not b else "changed"
+            out.append(finding(READ, "item", path, "public %s %s; contracts may name it" % (key, what), item["line"],
+                               a and a["text"], b and b["text"]))
+        else:
+            out.append(finding(SKIP, "item", path, "internal %s changed" % key, item["line"]))
     olds = {f["id"]: f for f in old["functions"]}
     news = {f["id"]: f for f in new["functions"]}
     for fid in sorted(set(olds) | set(news), key=lambda k: (news.get(k) or olds.get(k))["line"]):
@@ -280,8 +294,9 @@ def _review_build(path, base, head):
     except Exception as e:  # a reader bug must not hide a build change
         return [finding(READ, "unread", path, "could not read this BUILD file (%s); review it by hand" % e)]
     new = new_parsed["rules"]
-    for w in new_parsed["warnings"]:
-        out.append(finding(READ, "unread", path, w))
+    if new_parsed["warnings"]:
+        # Fail closed: a rule we can't read may be the one that turns proofs off.
+        return [finding(RED, "unread", path, w + "; it may turn proofs off") for w in new_parsed["warnings"]]
     for key in sorted(set(old) | set(new)):
         o, n = old.get(key), new.get(key)
         ok, nk = (o or {}).get("kwargs", {}), (n or {}).get("kwargs", {})
@@ -312,15 +327,24 @@ def _review_build(path, base, head):
             if _value(ok, kw) != _value(nk, kw):
                 out.append(finding(READ, kw, path, "%s: %s changed" % (key, kw), line, str(_value(ok, kw)), str(_value(nk, kw))))
         if o and n and _value(ok, "deps") != _value(nk, "deps"):
-            out.append(finding(SKIP, "deps", path, "%s: deps changed" % key, line))
+            out.append(finding(READ, "deps", path, "%s: deps changed; it now relies on other crates' contracts" % key, line,
+                               str(_value(ok, "deps")), str(_value(nk, "deps"))))
+        for kw in ("proved", "proves_on_build", "**"):
+            ov, nv = ok.get(kw), nk.get(kw)
+            if isinstance(nv, dict) and "expr" in nv and ov != nv:
+                out.append(finding(READ, "computed", path, "%s: %s is computed (%s); check what it evaluates to" %
+                                   (key, "**" if kw == "**" else kw, nv["expr"]), line))
     return out
 
 
 def _review_config(path, base, head):
     old, new = base.text(path), head.text(path)
-    risky = sorted(set(rattle.bazelrc_risks(new)) - set(rattle.bazelrc_risks(old)))
+    check = rattle.bzl_risks if path.endswith(".bzl") else rattle.bazelrc_risks
+    risky = sorted(set(check(new)) - set(check(old)))
     if risky:
-        return [finding(RED, "build-config", path, "changes which compiler or cache a build trusts: " + "; ".join(risky))]
+        why = "turns proofs off or adds assumptions for every rule that uses it" if path.endswith(".bzl") \
+            else "changes which compiler or cache a build trusts"
+        return [finding(RED, "build-config", path, "%s: %s" % (why, "; ".join(risky)))]
     return [finding(READ, "build-config", path, "build configuration changed; proofs may run differently", None, None,
                     _text_diff(old, new))]
 
@@ -358,8 +382,44 @@ def review(base_tree, head_tree):
                         findings.append(finding(RED, "uncovered-code", path, "Rust-dialect file changed and no proof covers it"))
         except Exception as e:  # never let one bad file hide the rest
             findings.append(finding(READ, "unread", path, "could not review this file (%s: %s); review it by hand" % (type(e).__name__, e)))
+    findings = _match_moves(findings, head)
+    for f in findings:
+        f.pop("_fn", None)
     findings.sort(key=lambda f: (-LEVELS[f["level"]], f["path"], f.get("line") or 0))
     return {"base": base_tree.label, "head": head_tree.label, "changed_files": len(changed), "findings": findings}
+
+
+def _match_moves(findings, head):
+    """A public function that left one file of a crate and arrived in another is a move, not a loss."""
+    def crate_of(f):
+        return _crate_dir(f["path"], head.files)
+    gone = {}
+    for f in findings:
+        if f["code"] == "removed":
+            gone.setdefault((crate_of(f), f["_fn"]["name"]), []).append(f)
+    arrived = {}
+    for f in findings:
+        if f["code"] == "new-promise":
+            arrived.setdefault((crate_of(f), f["_fn"]["name"]), []).append(f)
+    drop, extra = set(), []
+    for key, olds in gone.items():
+        news = arrived.get(key, [])
+        if len(olds) != 1 or len(news) != 1:
+            continue  # ambiguous: leave both for a person
+        old, new = olds[0], news[0]
+        crate = key[0]
+        proved, unproved = head.coverage(crate) if crate is not None else (False, set())
+        role, rel = _role(new["path"], crate) if crate is not None else ("other", new["path"])
+        moved = _review_fn(new["path"], old["_fn"], new["_fn"], proved and role == "code" and _module(rel) not in unproved)
+        moved = [f for f in moved if f["code"] != "code"]
+        for f in moved:
+            f["message"] += " (moved from %s)" % old["path"]
+        if not moved:
+            moved = [finding(SKIP, "moved", new["path"], "fn %s moved from %s with the same contract" %
+                             (new["_fn"]["id"], old["path"]), new.get("line"))]
+        drop.update((id(old), id(new)))
+        extra.extend(moved)
+    return [f for f in findings if id(f) not in drop] + extra
 
 
 def worst(result):

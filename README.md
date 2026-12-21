@@ -96,10 +96,14 @@ Every rule comes from Rattle's own documents; the source cites them.
 | Foreign (`extern "C"`/`"Rust"`) function added or changed, `#[link_name]` included | RED | "Each foreign function's contract becomes an axiom" |
 | `proved = False`, `proves_on_build = False`, new `unproved`, `unproved_tests`, `axioms`, `cc_deps`, `rust_deps` | RED | Proofs skipped or assumptions added (rules.bzl) |
 | `axiom` declared in any `.antt` | RED | A proof may assume it |
-| `.bazelrc` gains a disk or remote cache, or swaps the compiler | RED | "Do not share AnTT's or Bazel's cache" |
+| `.bazelrc` gains a disk or remote cache, or swaps the compiler; a `.bzl` macro gains `proved = False`, `axioms`... | RED | "Do not share AnTT's or Bazel's cache"; a macro sets every rule that uses it |
+| A BUILD file it can't read | RED | Fails closed: it may turn proofs off |
 | Code changed in an unproved crate or module | RED | No proof covers it |
-| Public clause changed, signature changed, new public promise, `specs/`, `lemmas/`, AnTT libraries, ghost blocks, `logic`, `processor`, build rules | READ | This is the promise; a person judges it |
-| `proofs/`, private functions, code under an unchanged contract | SKIP | Checked by AnTT when the build passes |
+| Public clause changed, signature changed, new public promise, public types and constants, `specs/`, `lemmas/`, AnTT libraries, ghost blocks, `deps`, `logic`, `processor`, settings computed by `select()` or variables | READ | This is the promise; a person judges it |
+| `proofs/`, private functions, code under an unchanged contract, a public function moved to another file with the same contract | SKIP | Checked by AnTT when the build passes |
+
+Rule settings are read through module-level constants and `**OPTIONS` dicts, so `NO = False` then
+`proved = NO` is still RED.
 
 It reads Rattle lexically (comments, strings, raw strings, nested generics, `impl`/`trait`/`mod`/`extern`
 blocks). On the upstream tree it reads 8,002 `.rt` files and 82,595 functions in about 11 seconds on 4 cores.

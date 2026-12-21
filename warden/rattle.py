@@ -152,13 +152,14 @@ IMPL_HEAD = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?impl\b")
 TRAIT_HEAD = re.compile(r"(?P<vis>pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)")
 MOD_HEAD = re.compile(r"(?P<vis>pub(?:\s*\([^)]*\))?\s+)?mod\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?P<end>[{;])")
 GHOST_BLOCK = re.compile(r"ghost\s*\{")
+ITEM_HEAD = re.compile(r"(?P<vis>pub(?:\s*\([^)]*\))?\s+)?(?P<kind>struct|enum|union|const|static|type)\s+(?:mut\s+)?(?P<name>[^\W\d]\w*)")
 MACRO_RULES = re.compile(r"macro_rules!\s*[A-Za-z_][A-Za-z0-9_]*\s*")
 
 
 def parse_rt(text, path=""):
     """Return {"crate_attrs": [...], "functions": [...], "ghosts": [...], "warnings": [...]} for one .rt file."""
     nc, st = _mask(text)
-    out = {"crate_attrs": [], "functions": [], "ghosts": [], "warnings": []}
+    out = {"crate_attrs": [], "functions": [], "ghosts": [], "items": [], "warnings": []}
     seen = {}
 
     def line_of(i):
@@ -332,8 +333,15 @@ def parse_rt(text, path=""):
             j = _scan_until(st, i, stop_chars="{;")
             if j < end and st[j] == "{":
                 j = _balanced(st, j, "{", "}")
+                # A struct with a brace body may still end in `;` only for tuple forms; nothing else to take.
             else:
                 j += 1
+            m = ITEM_HEAD.match(st, i)
+            if m:
+                # Contracts name types and constants (`types.A`), so their definitions are part of the promise.
+                key = "::".join(ctx["path"] + ["%s %s" % (m.group("kind"), m.group("name"))])
+                out["items"].append({"id": key, "public": (m.group("vis") or "").strip() == "pub",
+                                     "text": _norm(nc[i:j]), "attrs": sorted(attrs), "line": line_of(i)})
             i, attrs = max(j, i + 1), []
 
     items(0, len(st), {"path": [], "labels": []})
@@ -377,6 +385,19 @@ def parse_build(text, path=""):
     except SyntaxError as e:
         out["warnings"].append("%s: could not parse BUILD file (%s); review it by hand" % (path, e.msg))
         return out
+    # Module-level constants, so `NO = False` then `proved = NO` reads as False, not as a name.
+    env = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            v = _literal(stmt.value)
+            if not (isinstance(v, dict) and "expr" in v and len(v) == 1):
+                env[stmt.targets[0].id] = v
+
+    def value(node):
+        if isinstance(node, ast.Name) and node.id in env:
+            return env[node.id]
+        return _literal(node)
+
     count = 0
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not node.keywords:
@@ -384,7 +405,16 @@ def parse_build(text, path=""):
         func = ast.unparse(node.func)
         if func in ("load", "glob", "select", "package", "exports_files", "filegroup", "alias"):
             continue
-        kw = {k.arg: _literal(k.value) for k in node.keywords if k.arg}
+        kw = {}
+        for k in node.keywords:
+            if k.arg:
+                kw[k.arg] = value(k.value)
+            else:  # **OPTIONS: merge a known dict, otherwise keep it visible as an expression
+                v = value(k.value)
+                if isinstance(v, dict) and not ("expr" in v and len(v) == 1):
+                    kw.update(v)
+                else:
+                    kw["**"] = {"expr": ast.unparse(k.value)}
         name = kw.get("name")
         key = "%s(%s)" % (func, name if isinstance(name, str) else "#%d" % count)
         count += 1
@@ -393,6 +423,14 @@ def parse_build(text, path=""):
 
 
 BAZELRC_RED = re.compile(r"(disk_cache|remote_cache|remote_executor|//bazel:rattle\b|@rattle//bazel:rattle\b|checked=off)")
+
+
+BZL_RED = re.compile(r"\b(proved|proves_on_build)\s*=\s*False\b|\b(unproved|unproved_tests|axioms|cc_deps|rust_deps)\s*=")
+
+
+def bzl_risks(text):
+    """Lines in a .bzl macro that turn proofs off or add assumptions for every rule that uses it."""
+    return [_norm(l) for l in text.splitlines() if BZL_RED.search(l) and not l.strip().startswith("#")]
 
 
 def bazelrc_risks(text):

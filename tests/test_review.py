@@ -170,6 +170,47 @@ class Mutations(unittest.TestCase):
         self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    proves_on_build = False,')
         self.assertFinding("red", "proves-on-build")
 
+    def test_constant_proved_false_is_red(self):
+        self.edit("BUILD.bazel", 'load(', 'OFF = False\n\nload(')
+        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    proved = OFF,')
+        self.assertFinding("red", "proved-false")
+
+    def test_options_dict_is_red(self):
+        self.edit("BUILD.bazel", 'load(', 'OPTS = {"unproved": ["limits"]}\n\nload(')
+        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    **OPTS,')
+        self.assertFinding("red", "unproved")
+
+    def test_computed_setting_is_read(self):
+        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    proved = select({"//x": False}),')
+        self.assertFinding("read", "computed")
+
+    def test_macro_turning_proofs_off_is_red(self):
+        self.write("defs.bzl", "def crate(name):\n    rattle_library(name = name, proved = False)\n")
+        self.assertFinding("red", "build-config")
+
+    def test_deps_change_is_read(self):
+        self.edit("BUILD.bazel", '"@rattle//library/std"', '"//my/fork/std"')
+        self.assertFinding("read", "deps")
+
+    def test_public_type_change_is_read(self):
+        self.edit("src/lib.rt", "pub const CAP: u64 = 1_000_000;", "pub const CAP: u64 = 2_000_000;")
+        self.assertFinding("read", "item")
+
+    def test_move_between_files_with_same_contract_is_skip(self):
+        with open(os.path.join(self.head, "src", "limits.rt"), encoding="utf-8") as f:
+            clamp = f.read()
+        self.write("src/limits.rt", "")
+        self.write("src/bounds.rt", clamp)
+        self.assertEqual([(f["level"], f["code"]) for f in self.run_review()], [("skip", "moved")])
+
+    def test_move_that_drops_a_clause_is_red(self):
+        with open(os.path.join(self.head, "src", "limits.rt"), encoding="utf-8") as f:
+            clamp = f.read()
+        self.write("src/limits.rt", "")
+        self.write("src/bounds.rt", clamp.replace("    ensures { result ≤ hi }\n", ""))
+        hit = self.assertFinding("red", "clause-removed")[0]
+        self.assertIn("moved from src/limits.rt", hit["message"])
+
     def test_shared_cache_is_red(self):
         self.write(".bazelrc", "build --disk_cache=/tmp/shared\n")
         self.assertFinding("red", "build-config")
@@ -177,6 +218,11 @@ class Mutations(unittest.TestCase):
     def test_swapped_compiler_is_red(self):
         self.write(".bazelrc", "build --@rattle//bazel:rattle=//my:compiler\n")
         self.assertFinding("red", "build-config")
+
+
+    def test_unreadable_build_is_red(self):
+        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",,')
+        self.assertFinding("red", "unread")
 
 
 class Links(unittest.TestCase):
