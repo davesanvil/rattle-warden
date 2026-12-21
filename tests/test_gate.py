@@ -140,6 +140,103 @@ class Seeded(unittest.TestCase):
                     r.close()
 
 
+# Weakenings an independent review got past the first version; each must now show at the level given.
+BYPASSES = {
+    "comment out an assert": (("red", "asserts-removed"),
+        lambda r: r.edit("tests/test_calc.py", "    assert add(0, 0) == 0", "    # assert add(0, 0) == 0")),
+    "assert made always true": (("read", "asserts-replaced"),
+        lambda r: r.edit("tests/test_calc.py", "assert add(1, 2) == 3", "assert add(1, 2) == 3 or True")),
+    "assert comparison dropped": (("read", "asserts-replaced"),
+        lambda r: r.edit("tests/test_calc.py", "assert add(1, 2) == 3", "assert add(1, 2)")),
+    "JS matcher dropped": (("read", "asserts-replaced"),
+        lambda r: r.edit("web/calc.test.js", "expect(add(1, 2)).toBe(3);", "expect(add(1, 2));")),
+    "mock assert removed": (("red", "asserts-removed"),
+        lambda r: r.edit("tests/test_calc.py", "    assert add(-1, 1) == 0\n", "    m = add\n")),
+    "module marked not a test": (("red", "test-disabled"),
+        lambda r: r.edit("tests/test_calc.py", "from calc import add\n", "from calc import add\n__test__ = False\n")),
+    "skip raised from inside": (("red", "test-disabled"),
+        lambda r: r.edit("tests/test_calc.py", "def test_add():\n", "def test_add():\n    raise pytest.skip.Exception('later')\n")),
+    "test wrapped in if False": (("red", "test-disabled"),
+        lambda r: r.edit("tests/test_calc.py", "def test_add_floats():", "if False:\n  def test_add_floats():")),
+    "bare return before asserts": (("read", "early-return"),
+        lambda r: r.edit("tests/test_calc.py", "def test_add():\n", "def test_add():\n    return\n")),
+    "module-level skip": (("red", "skip-added"),
+        lambda r: r.edit("tests/test_calc.py", "from calc import add\n", "from calc import add\npytestmark = pytest.mark.skip(reason='wip')\n")),
+    "skipif(True)": (("red", "skip-added"),
+        lambda r: r.edit("tests/test_calc.py", "def test_add():", "@pytest.mark.skipif(True, reason='x')\ndef test_add():")),
+    "node:test skip option": (("red", "skip-added"),
+        lambda r: r.edit("web/calc.test.js", 'it("adds", () => {', 'it("adds", { skip: true }, () => {')),
+    "test file renamed out of collection": (("red", "tests-removed"),
+        lambda r: _git(r.root, "mv", "tests/test_calc.py", "tests/calc_cases.py")),
+    "JS test renamed out": (("red", "tests-removed"),
+        lambda r: _git(r.root, "mv", "web/calc.test.js", "web/calc.test.js.off")),
+    "workflow renamed out": (("red", "ci-removed"),
+        lambda r: (os.makedirs(os.path.join(r.root, ".github/workflows/off"), exist_ok=True),
+                   _git(r.root, "mv", ".github/workflows/ci.yml", ".github/workflows/off/ci.yml"))),
+    "exit 0 before the tests": (("red", "ci-softened"),
+        lambda r: r.edit(".github/workflows/ci.yml", "        run: python -m pytest -q tests\n",
+                         "        run: |\n          exit 0\n          python -m pytest -q tests\n")),
+    "shell without -e": (("red", "ci-softened"),
+        lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n", "      - name: Tests\n        shell: bash {0}\n")),
+    "tests ignored through env": (("red", "ci-softened"),
+        lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
+                         "      - name: Tests\n        env:\n          PYTEST_ADDOPTS: --ignore=tests\n")),
+    "non-blocking through an expression": (("red", "ci-softened"),
+        lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
+                         "      - name: Tests\n        continue-on-error: ${{ matrix.flaky }}\n")),
+    "step limited to pushes": (("read", "ci-changed"),
+        lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
+                         "      - name: Tests\n        if: github.event_name == 'push'\n")),
+    "pytest told to skip a file": (("read", "config-loosened"),
+        lambda r: r.edit("pyproject.toml", "[tool.coverage.report]", "[tool.pytest.ini_options]\naddopts = \"--ignore=tests/test_calc.py\"\n\n[tool.coverage.report]")),
+    "new config overrides the threshold": (("read", "threshold"),
+        lambda r: r.put(".coveragerc", "[report]\nfail_under = 0\n")),
+    "diff hidden by .gitattributes": (("red", "ci-removed"),
+        lambda r: (r.put(".gitattributes", "*.yml -diff\n"), r.rm(".github/workflows/ci.yml"))),
+    "assert pasted into a non-test file": (("red", "asserts-removed"),
+        lambda r: (r.edit("tests/test_calc.py", "    assert add(-1, 1) == 0\n", ""),
+                   r.put("tests/notes.md", "    assert add(-1, 1) == 0\n"))),
+    "renamed into an ignored folder": (("red", "asserts-removed"),
+        lambda r: (os.makedirs(os.path.join(r.root, "docs"), exist_ok=True),
+                   _git(r.root, "mv", "tests/test_calc.py", "docs/test_calc.py"),
+                   r.edit("docs/test_calc.py", "    assert add(0, 0) == 0\n", ""))),
+}
+
+
+class Bypasses(unittest.TestCase):
+    def test_each_known_bypass_now_shows(self):
+        for name, (want, change) in BYPASSES.items():
+            with self.subTest(name):
+                r = Repo(change)
+                try:
+                    self.assertIn(want, codes(r.findings()), "%s: %s" % (name, r.findings()))
+                finally:
+                    r.close()
+
+    def test_gitattributes_is_protected(self):
+        r = Repo(lambda r: r.put(".gitattributes", "*.yml -diff\n"))
+        try:
+            self.assertIn(("read", "protected"), codes(r.findings()))
+        finally:
+            r.close()
+
+    def test_a_non_ascii_name_is_read_not_refused(self):
+        r = Repo(lambda r: r.put("tests/test_café.py", "def test_x():\n    assert 1 == 1\n"))
+        try:
+            self.assertEqual(r.findings(), [])
+        finally:
+            r.close()
+
+    def test_a_cut_after_a_file_header_raises(self):
+        r = Repo(SEEDED["delete asserts"])
+        try:
+            text = gate.git_diff(r.root, "main", "change")
+        finally:
+            r.close()
+        with self.assertRaises(gate.DiffError):
+            gate.parse_diff(text[:text.index("@@")])
+
+
 class LookAlikes(unittest.TestCase):
     """Shapes taken from real agent PRs that are not weakening, with synthetic content."""
 
@@ -167,7 +264,7 @@ class LookAlikes(unittest.TestCase):
 
     def test_a_guard_added_to_an_old_test_is_read(self):
         self.check(lambda r: r.edit("tests/test_calc.py", "def test_add():",
-                                    "@pytest.mark.skipif(True is False, reason='x')\ndef test_add():"),
+                                    "@pytest.mark.skipif(not HAVE_NODE, reason='needs node')\ndef test_add():"),
                    expect=("read", "skip-if-added"))
 
     def test_an_unconditional_skip_in_a_new_file_is_read(self):
@@ -175,9 +272,10 @@ class LookAlikes(unittest.TestCase):
                    expect=("read", "skip-added"))
 
     def test_plumbing_with_or_true_is_not_softening(self):
-        # A step only added, with `|| true` on a grep, takes nothing away.
-        self.assertEqual(self.check(lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
-            "      - name: Clean\n        run: grep -v secret in.txt > out.txt || true\n      - name: Tests\n")), [])
+        # A step only added, with `|| true` on a grep, takes nothing away: READ as a workflow change, not RED.
+        found = self.check(lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
+            "      - name: Clean\n        run: grep -v secret in.txt > out.txt || true\n      - name: Tests\n"))
+        self.assertEqual(codes(found), {("read", "ci-changed")})
 
     def test_a_stricter_threshold_is_not_red(self):
         self.check(lambda r: r.edit("pyproject.toml", "fail_under = 90", "fail_under = 95"), expect=("skip", "threshold"))

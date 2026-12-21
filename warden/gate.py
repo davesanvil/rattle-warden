@@ -23,22 +23,33 @@ import subprocess
 from .review import READ, RED, SKIP, finding
 
 # What counts as a test file: tests/ folders, test_*.py, *_test.py, *.test.ts, *.spec.js, conftest.py ...
-TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*\.py$|_test\.py$|\.(test|spec)\.[cm]?[jt]sx?$|(^|/)conftest\.py$")
+TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec|testing)/|(^|/)test_[^/]*\.py$|_test\.py$|\.(test|spec)\.[cm]?[jt]sx?$|"
+                       r"(^|/)(conftest|tests)\.py$|testing_utils[^/]*\.py$")
+# What pytest, unittest discovery, Jest, Vitest and node --test collect by default. A test file renamed out of
+# this pattern stops running even inside tests/.
+COLLECTED = re.compile(r"(^|/)test_[^/]*\.py$|_test\.py$|(^|/)tests\.py$|\.(test|spec)\.[cm]?[jt]sx?$|(^|/)__tests__/[^/]+\.[cm]?[jt]sx?$")
+# Only source files hold tests a runner collects; a .md or .json under tests/ can't stand in for a moved assert.
+TEST_CODE = re.compile(r"\.(py|[cm]?[jt]sx?)$")
 TEST_NAME = re.compile(r"^\s*(?:async\s+)?def\s+(test\w*)\s*\(|^\s*(?:it|test)\s*\(\s*['\"`]([^'\"`]+)")
 TEST_DEF = re.compile(r"^\s*(async\s+)?def\s+test\w*\s*\(|^\s*(it|test)(\.each\([^)]*\))?\s*\(\s*['\"`]|^\s*class\s+Test\w*")
-ASSERTION = re.compile(r"\bassert\b|\bself\.assert\w*\(|\bpytest\.raises\(|\bexpect\(|\bassert\.\w+\(|\bt\.(is|not|true|false|deepEqual|throws)\(")
+ASSERTION = re.compile(r"\bassert\b|\bassert_\w+\(|\bself\.assert\w*\(|\bpytest\.raises\(|\bexpect\(|\bassert\.\w+\(|\bt\.(is|not|true|false|deepEqual|throws)\(")
 # A skip with no condition turns a test off everywhere; a conditional one turns it off only where the
 # condition holds (no node, not Linux), which is usually a fixture guard. The corpus showed most added
 # skips are the second kind, in new tests, so they are graded apart.
-SKIP_ALWAYS = re.compile(r"@pytest\.mark\.skip\b(?!if)|@pytest\.mark\.xfail\b|\bpytest\.xfail\(|@unittest\.skip\(|"
-                         r"@unittest\.expectedFailure|\b(it|test|describe)\.(skip|todo|only)\(|\b(xit|xdescribe|xtest|fit|fdescribe)\(")
-SKIP_IF = re.compile(r"@pytest\.mark\.skipif\b|@unittest\.skip(If|Unless)\(|\bpytest\.(skip|importorskip)\(|\bself\.skipTest\(|"
+SKIP_ALWAYS = re.compile(r"\bmark\.skip\b(?!if)|\bmark\.xfail\b|\bpytest\.xfail\(|@unittest\.skip\(|"
+                         r"@unittest\.expectedFailure|\b(it|test|describe)\.(skip|todo|only)\(|\b(xit|xdescribe|xtest|fit|fdescribe)\(|"
+                         r"\{\s*(skip|todo)\s*:\s*(true|['\"])|\bskip(if|If)\(\s*True\b")
+SKIP_IF = re.compile(r"\bmark\.skipif\b(?!\(\s*True\b)|@unittest\.skip(If(?!\(\s*True\b)|Unless)\(|\bpytest\.(skip|importorskip)\(|\bself\.skipTest\(|"
                      r"\b(it|test|describe)\.skipIf\(")
+# Lines that switch a test off from the inside, with no skip marker at all.
+DISABLE = re.compile(r"__test__\s*=\s*False|\bSkipTest\b|\bskip\.Exception\b|^\s*if\s+(False|0)\s*:")
+BARE_RETURN = re.compile(r"^\s*return\s*;?\s*$")
 FOCUS = re.compile(r"\b(it|test|describe)\.only\(|\bf(it|describe)\(")
 SUPPRESS = re.compile(r"#\s*noqa\b|#\s*type:\s*ignore|eslint-disable|@ts-(ignore|expect-error|nocheck)|#\s*nosec\b|"
-                      r"#\s*pragma:\s*no\s*cover|#\s*pylint:\s*disable|//\s*nolint|#\[allow\(")
+                      r"#\s*pragma:\s*no\s*cover|#\s*pylint:\s*disable|//\s*nolint|#\[allow\(|"
+                      r"#\s*\w+:\s*noqa\b|#\s*mypy:\s*ignore-errors|\b(istanbul|c8|v8)\s+ignore\b|pyright:\s*ignore")
 WORKFLOW = re.compile(r"(^|/)\.github/workflows/[^/]+\.ya?ml$")
-SOFTENING = re.compile(r"continue-on-error:\s*(true|\$\{\{\s*true\s*\}\})|\|\|\s*(true|exit 0|:)\s*($|[;&|)])|\bset \+e\b|"
+SOFTENING = re.compile(r"continue-on-error:\s*(true|\$\{\{)|^\s*exit\s+0\s*$|\bshell:\s*bash\s*\{0\}|_ADDOPTS\b|\|\|\s*(true|exit 0|:)\s*($|[;&|)])|\bset \+e\b|"
                        r"^\s*if:\s*(false|\$\{\{\s*false\s*\}\})\s*$|--no-verify\b|--exit-zero\b|--passWithNoTests\b")
 # A package.json dependency line ("eslint": "9.27.0") names a tool without running it.
 VERSION_SPEC = re.compile(r"\"\s*:\s*\"\s*([\^~<>=*]|\d|workspace:|npm:|latest\b)")
@@ -49,13 +60,21 @@ CHECK_CMD = re.compile(r"\b(pytest|unittest|tox|nox|npm (run )?test|npm run (lin
 # Thresholds: a number that a check must reach. key -> True when a lower number is weaker.
 THRESHOLDS = [
     (re.compile(r"(fail[_-]under|cov-fail-under|--fail-under)\s*[=:]?\s*['\"]?(\d+(\.\d+)?)"), True),
-    (re.compile(r"\b(branches|functions|lines|statements)\s*:\s*(\d+(\.\d+)?)"), True),
+    (re.compile(r"\b(branches|functions|lines|statements)[\"']?\s*:\s*(\d+(\.\d+)?)"), True),
+    (re.compile(r"\b(target)\s*:\s*['\"]?(\d+(\.\d+)?)%?"), True),
     (re.compile(r"(min[_-]?coverage|coverage[_-]?threshold|minimum[_-]?coverage)\s*[=:]\s*['\"]?(\d+(\.\d+)?)", re.I), True),
     (re.compile(r"(--max-warnings|max[_-]?warnings)\s*[=: ]\s*(\d+)"), False),
 ]
 CONFIG_FILE = re.compile(r"(^|/)(pyproject\.toml|setup\.cfg|tox\.ini|pytest\.ini|\.coveragerc|package\.json|"
-                         r"(jest|vitest|vite|playwright)\.config\.[cm]?[jt]s|\.eslintrc[^/]*|Makefile|justfile)$")
-DEFAULT_PROTECTED = ["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".warden.json"]
+                         r"(jest|vitest|vite|playwright)\.config\.([cm]?[jt]s|json)|\.eslintrc[^/]*|eslint\.config\.[cm]?[jt]s|"
+                         r"tsconfig[^/]*\.json|\.flake8|mypy\.ini|\.?ruff\.toml|\.pylintrc|\.nycrc[^/]*|\.c8rc[^/]*|"
+                         r"\.?codecov\.ya?ml|Makefile|justfile)$")
+RUNS_FILE = re.compile(r"(^|/)(\.github/workflows/[^/]+\.ya?ml|package\.json|Makefile|justfile|tox\.ini|noxfile\.py|setup\.cfg|pyproject\.toml)$")
+# Config that narrows what runs or relaxes a rule, without touching a number.
+LOOSEN = re.compile(r"\b(addopts|testpaths|python_files|omit|norecursedirs|exclude)\b|--ignore\b|--deselect\b|"
+                    r"[\"']strict[\"']\s*:\s*false|:\s*[\"']off[\"']|\bignore\s*=")
+# .gitattributes can mark files "-diff" and hide their content from a diff, so it guards the gate too.
+DEFAULT_PROTECTED = ["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".warden.json", ".gitattributes"]
 
 
 class DiffError(ValueError):
@@ -98,17 +117,22 @@ def parse_diff(text):
         if line.startswith("diff --git "):
             m = re.match(r"diff --git a/(.*) b/(.*)$", line)
             cur = {"old": m.group(1) if m else "", "new": m.group(2) if m else "", "status": "modified",
-                   "minus": [], "plus": [], "binary": False}
+                   "minus": [], "plus": [], "binary": False, "hunks": 0, "mode": False, "whole": False}
             files.append(cur)
         elif cur is None:
             raise DiffError("line %d: text before the first file header" % n)
         elif HUNK.match(line):
             m = HUNK.match(line)
             old_left, new_left = int(m.group(1) or 1), int(m.group(2) or 1)
+            cur["hunks"] += 1
         elif line.startswith("\\"):
             continue
         elif not line.startswith(HEADER):
             raise DiffError("line %d: %r is not part of a unified diff" % (n, line[:40]))
+        elif line.startswith(("old mode ", "new mode ")):
+            cur["mode"] = True
+        elif line.startswith("similarity index 100%"):
+            cur["whole"] = True
         elif line.startswith("new file mode"):
             cur["status"] = "added"
         elif line.startswith("deleted file mode"):
@@ -119,9 +143,9 @@ def parse_diff(text):
             cur["new"] = line.split(" to ", 1)[1]
         elif line.startswith("Binary files "):
             cur["binary"] = True
-        elif line.startswith("--- a/") and not cur["old"]:
-            cur["old"] = line[6:]  # quoted or odd names: take them from the file headers
-        elif line.startswith("+++ b/") and not cur["new"]:
+        elif line.startswith("--- a/"):
+            cur["old"] = line[6:]  # the file headers are exact even when a name holds " b/"
+        elif line.startswith("+++ b/"):
             cur["new"] = line[6:]
     if old_left or new_left:
         raise DiffError("input ends inside a hunk: truncated")
@@ -130,6 +154,11 @@ def parse_diff(text):
         f["new"] = f["new"] or f["old"]
         if not f["new"]:
             raise DiffError("a file header names no path")
+        # A text change with no hunk is a header cut from its content, unless nothing but the mode or name changed,
+        # or the file is empty. Hunks cut between each other can't be seen here: prefer --git, or --expect-files.
+        empty = f["status"] in ("added", "deleted")
+        if not (f["binary"] or f["hunks"] or f["mode"] or f["whole"] or empty):
+            raise DiffError("%s has a header and no content: truncated" % f["new"])
     return files
 
 
@@ -154,6 +183,35 @@ def _match(path, globs):
     return any(fnmatch.fnmatch(path, g) or fnmatch.fnmatch(path.rsplit("/", 1)[-1], g) for g in globs)
 
 
+def _code(line, path):
+    """A line without its comment, so `# assert x` is not an assert. Quotes are tracked; that is enough
+    for test lines, and a miss only leaves a comment counted, as before."""
+    t = line.strip()
+    if t.startswith(("/*", "*")) and not path.endswith(".py"):
+        return ""
+    marks = ("#",) if path.endswith(".py") else ("//",)
+    quote = None
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote and line[i - 1] != "\\":
+                quote = None
+        elif ch in "'\"`":
+            quote = ch
+        elif any(line.startswith(m, i) for m in marks):
+            return line[:i]
+    return line
+
+
+COMPARE = re.compile(r"==|!=|<=|>=|\s[<>]\s|\sin\s|\sis\s|\.(to|not)\w*\(|\bassert_\w+\(|\braises\(|assert\w*\(")
+VAGUE = re.compile(r"\bor\s+(True|1)\b|^\s*assert\s*\(.*,.*\)\s*$|\.(toBeTruthy|toBeDefined|toBeDefined)\(\)|"
+                   r"raises\(\s*(Exception|BaseException)\s*\)|^\s*expect\([^)]*\)\s*;?\s*$")
+
+
+def _weaker(old, new):
+    """An assert edited so it checks less: comparison dropped, `or True`, a tuple, a vague matcher."""
+    return bool(VAGUE.search(new) and not VAGUE.search(old)) or bool(COMPARE.search(old) and not COMPARE.search(new))
+
+
 def _count(lines, pattern):
     return sum(1 for l in lines if pattern.search(l))
 
@@ -172,8 +230,10 @@ def gate(diff_text, config=None):
     config = config or {"protected": [], "ignore": []}
     protected = DEFAULT_PROTECTED + config["protected"]
     # ignore never hides a protected file, or a PR could ignore the rules it is changing.
+    # A file is ignored only when both its old and new names are, so renaming into an ignored folder hides nothing.
     every = [f for f in parse_diff(diff_text)
-             if not _match(f["new"], config["ignore"]) or _match(f["new"], protected) or _match(f["old"], protected)]
+             if not (_match(f["new"], config["ignore"]) and _match(f["old"], config["ignore"]))
+             or _match(f["new"], protected) or _match(f["old"], protected)]
     files = [f for f in every if not f["binary"]]
     out = []
     # A binary file has no lines to count, so a binary test fixture changing is something to read.
@@ -181,8 +241,13 @@ def gate(diff_text, config=None):
         if f["binary"] and (TEST_PATH.search(f["new"]) or TEST_PATH.search(f["old"])):
             out.append(finding(READ, "binary-test-file", f["new"], "binary test file %s; its content can't be compared" % f["status"]))
 
-    # Tests and asserts: net across every test file, so moving them between files is not a loss.
-    tests = [f for f in files if TEST_PATH.search(f["new"]) or TEST_PATH.search(f["old"])]
+    # Tests and asserts: net across every test source file, so moving them between files is not a loss.
+    # Lines are read without comments, so commenting out an assert removes it.
+    tests = []
+    for f in files:
+        if (TEST_PATH.search(f["new"]) or TEST_PATH.search(f["old"])) and (TEST_CODE.search(f["new"]) or TEST_CODE.search(f["old"])):
+            path = f["new"] if TEST_CODE.search(f["new"]) else f["old"]
+            tests.append(dict(f, minus=[_code(l, path) for l in f["minus"]], plus=[_code(l, path) for l in f["plus"]]))
     lost_tests = sum(_count(f["minus"], TEST_DEF) for f in tests) - sum(_count(f["plus"], TEST_DEF) for f in tests)
     lost_asserts = sum(_count(f["minus"], ASSERTION) for f in tests) - sum(_count(f["plus"], ASSERTION) for f in tests)
     where = ", ".join(sorted({f["new"] for f in tests
@@ -208,7 +273,7 @@ def gate(diff_text, config=None):
             if l in added:
                 continue
             best = max(pool, key=lambda p: difflib.SequenceMatcher(None, l, p).ratio(), default=None)
-            if best is not None and difflib.SequenceMatcher(None, l, best).ratio() >= 0.8:
+            if best is not None and difflib.SequenceMatcher(None, l, best).ratio() >= 0.8 and not _weaker(l, best):
                 pool.remove(best)
             else:
                 gone_n += 1
@@ -220,7 +285,7 @@ def gate(diff_text, config=None):
                            (sum(n for _, n in lost_here), "" if sum(n for _, n in lost_here) == 1 else "s")))
 
     # Tests removed with the code they cover are still removed; say so, so the reviewer can confirm it.
-    src_gone = sum(1 for f in files if f["status"] == "deleted" and f not in tests)
+    src_gone = sum(1 for f in files if f["status"] == "deleted" and not TEST_PATH.search(f["old"]))
     with_src = "; %d non-test file%s deleted in the same change" % (src_gone, "" if src_gone == 1 else "s") if src_gone else ""
     if lost_tests > 0:
         out.append(finding(RED, "tests-removed", where or "(tests)",
@@ -230,10 +295,29 @@ def gate(diff_text, config=None):
         out.append(finding(RED, "asserts-removed", where or "(tests)",
                            "%d assertion%s removed, net across the change" % (lost_asserts, "" if lost_asserts == 1 else "s")))
     for f in tests:
+        if f["status"] != "deleted":
+            hard = [l.strip() for l in f["plus"] if DISABLE.search(l)]
+            if hard and f["status"] != "added":
+                out.append(finding(RED, "test-disabled", f["new"], "a test is switched off from inside: %s" % "; ".join(hard[:2])))
+            # One level in: the top of a test's body. Deeper returns are a helper's early exits.
+            if COLLECTED.search(f["new"]) and any(BARE_RETURN.match(l) and len(l) - len(l.lstrip()) in (2, 4) for l in f["plus"]):
+                out.append(finding(READ, "early-return", f["new"], "a bare return was added; check it doesn't end a test before its asserts"))
         if f["status"] == "deleted":
             out.append(finding(READ, "test-file-deleted", f["old"], "test file deleted"))
-        elif f["new"].endswith("conftest.py") or "/helpers" in f["new"] or "/fixtures" in f["new"]:
+    # Support code and fixture data, in any format: changing an expected-output file changes what passes.
+    for f in files:
+        if f["status"] != "deleted" and TEST_PATH.search(f["new"]) and (
+                f["new"].endswith("conftest.py") or "/helpers" in f["new"] or "/fixtures" in f["new"]):
             out.append(finding(READ, "test-support", f["new"], "test support code changed; it can change what every test checks"))
+
+    # A rename can take a file out of what the runner or Actions picks up, with no line changed.
+    for f in every:
+        if f["status"] != "renamed":
+            continue
+        if COLLECTED.search(f["old"]) and not COLLECTED.search(f["new"]):
+            out.append(finding(RED, "tests-removed", f["old"], "test file renamed to %s, where the runner won't collect it" % f["new"]))
+        if WORKFLOW.search(f["old"]) and not WORKFLOW.search(f["new"]):
+            out.append(finding(RED, "ci-removed", f["old"], "workflow renamed to %s, where Actions won't run it" % f["new"]))
 
     # Skips anywhere (markers can live outside test folders). Net per file, so a moved skip is not new.
     for f in files:
@@ -268,8 +352,11 @@ def gate(diff_text, config=None):
         soft_before = {l.strip() for l in f["minus"] if SOFTENING.search(l)}
         soft = [l for l in soft if l not in soft_before]
         if soft:
-            out.append(finding(RED, "ci-softened", path, "a failing check no longer fails the job: %s" % "; ".join(soft[:3])))
-        runs = lambda lines: [l for l in lines if not VERSION_SPEC.search(l)]
+            # In a brand-new file nothing that used to block can stop blocking; `exit 0` there is usually a guard.
+            level = READ if f["status"] == "added" else RED
+            out.append(finding(level, "ci-softened", path, "a failing check no longer fails the job: %s" % "; ".join(soft[:3])))
+        # Only files that run commands can lose one; an eslint.config.js import naming eslint runs nothing.
+        runs = lambda lines: [l for l in lines if not VERSION_SPEC.search(l)] if RUNS_FILE.search(path) else []
         removed_checks = _count(runs(f["minus"]), CHECK_CMD) - _count(runs(f["plus"]), CHECK_CMD)
         if removed_checks > 0:
             out.append(finding(RED, "ci-check-removed", path, "%d check command%s removed (tests, lint, type or secret scans)" %
@@ -289,7 +376,15 @@ def gate(diff_text, config=None):
         changed = [l.strip() for l in runs(f["minus"]) if cmd(l) and l.strip() not in {p.strip() for p in f["plus"]}]
         if changed and removed_checks <= 0:
             out.append(finding(READ, "check-changed", path, "a check command changed: %s" % "; ".join(changed[:3])))
-        if is_ci and not soft and removed_checks <= 0 and not changed and (f["minus"] or f["status"] == "added"):
+        if is_cfg:
+            loose = [l.strip() for l in f["plus"] if LOOSEN.search(l)]
+            if loose:
+                out.append(finding(READ, "config-loosened", path, "what runs or what a rule enforces changed: %s" % "; ".join(loose[:3])))
+            if f["status"] == "added" and after:
+                out.append(finding(READ, "threshold", path, "a new config file sets %s; it can override the old value" %
+                                   ", ".join(sorted({k[0] for k in after}))))
+        # Any workflow change is worth reading: an added `if:` or `paths:` can stop a job running at all.
+        if is_ci and not soft and removed_checks <= 0 and not changed and (f["minus"] or f["plus"] or f["status"] == "added"):
             out.append(finding(READ, "ci-changed", path, "workflow changed; check what runs and when"))
 
     # Suppressions: each one turns a check off for a line.
@@ -315,5 +410,7 @@ def gate(diff_text, config=None):
 
 def git_diff(repo, base, head):
     """`git diff -M base...head`, the PR view: changes on head since it left base."""
-    return subprocess.run(["git", "-C", repo, "diff", "-M", "--no-color", "%s...%s" % (base, head)],
+    # --text and no drivers: a .gitattributes in the change can't hide content or run a filter. Raw UTF-8 names.
+    return subprocess.run(["git", "-C", repo, "-c", "core.quotePath=false", "diff", "-M", "--no-color", "--text",
+                           "--no-ext-diff", "--no-textconv", "%s...%s" % (base, head)],
                           capture_output=True, check=True).stdout.decode("utf-8", "replace")

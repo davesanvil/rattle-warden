@@ -104,15 +104,17 @@ JavaScript/TypeScript and GitHub Actions.
 
 | Change | Level |
 |---|---|
-| Tests or asserts removed, net across the whole change (moving them between files is not a loss) | RED |
+| Tests or asserts removed, net across the whole change (moving them between files is not a loss); commented-out asserts count as removed | RED |
+| A test switched off from inside (`__test__ = False`, `raise SkipTest`, `if False:`), or a test file or workflow renamed so it stops being collected or run | RED |
 | An existing test skipped or marked xfail with no condition; `.only` / `fit` anywhere | RED |
-| A CI step made non-blocking (`continue-on-error`, `if: false`, `set +e`, a check command `\|\| true`, `--exit-zero`, `--no-verify`...) | RED |
+| A CI step made non-blocking (`continue-on-error`, `if: false`, `set +e`, `exit 0`, `shell: bash {0}`, `*_ADDOPTS`, a check command `\|\| true`, `--exit-zero`, `--no-verify`...) | RED |
 | Check commands removed from a workflow or `package.json` scripts; a workflow deleted | RED |
 | A coverage or warning threshold lowered or removed | RED |
-| A protected file deleted (`CODEOWNERS`, `.warden.json`, and the globs you list) | RED |
+| A protected file deleted (`CODEOWNERS`, `.warden.json`, `.gitattributes`, and the globs you list) | RED |
 | A conditional skip (`skipif`, `skipUnless`, `pytest.skip(...)`) added to an existing test file | READ |
 | Test files deleted, test support (`conftest.py`, fixtures, helpers) changed, a workflow changed | READ |
-| Asserts removed and not found again, even when the totals balance; tests gone by name; a check command changed in place; a binary test file changed | READ |
+| Asserts removed and not found again, or edited until they check less (`== 3` dropped, `or True`, `.toBe(3)` dropped), even when the totals balance; tests gone by name; a check command changed in place; a binary test file changed | READ |
+| Any workflow change; pytest, coverage, lint or type config that narrows what runs (`addopts`, `testpaths`, `omit`, `--ignore`, `"strict": false`, a rule set `off`); a threshold set in a new config file | READ |
 | Lint or type suppressions added (`noqa`, `type: ignore`, `eslint-disable`, `@ts-ignore`, `nosec`...) | READ |
 | A protected file changed | READ |
 | A threshold raised | SKIP |
@@ -192,9 +194,12 @@ trust surface is the contracts, specs and build rules. We found no equivalent fo
 - `verdict` reads rule settings statically; a setting computed at load time (a variable it can't resolve, `select()`) gives `no-verdict`.
 - Rattle itself is a research preview, "not security audited", with known holes; a `proved` label inherits
   its threat model (the x86/Linux model, the trusted front end, AnTT).
-- `gate` counts shapes, not meaning. It doesn't see an assert made weaker in place (`== 3` to `is not None`),
-  the code under test mocked out, a test renamed so the runner stops collecting it, or a check moved to a
-  job that nothing requires. It catches the common, cheap ways; a reviewer still owns the rest.
+- `gate` counts shapes, not meaning. It doesn't see the code under test mocked out, a test shadowed by a second
+  definition of the same name, a parametrize case removed, a skip moved from one test to another, or a check
+  moved to a job that nothing requires. It catches the common, cheap ways; a reviewer still owns the rest.
+- It reads the diff with `--text --no-ext-diff --no-textconv`, so `.gitattributes` can't hide content. With
+  `--diff FILE`, a cut between two hunks of one file can't be seen from the text; use `--git`, or pass
+  `--expect-files` and compare line counts with your forge.
 
 ## Building the Rattle toolchain
 
