@@ -324,8 +324,8 @@ def _scan(lines, path, start=None):
                 quote = ch
             kept.append(ch)
             i += 1
-        if quote == "`":
-            carry = "`"  # a template literal left open runs on to the next line
+        if quote == "`" or quote and line.endswith("\\"):
+            carry = quote  # a template, or a quoted string ended with a backslash, runs on to the next line
         out.append("".join(kept))
     return out, before, "*/" if in_block else carry
 
@@ -366,7 +366,7 @@ def _code(line, path):
 
 # The text inside a one-line string, so `"assert f(5) == 6"` or `"expect(x)";` asserts nothing. The two branches
 # are disjoint (an escape, or any other character), so the match is linear however many escapes a string holds.
-QUOTED = re.compile(r"""(["'`])(?:\\.|(?!\1)[^\\])*(?:\1|$)""")
+QUOTED = re.compile(r"""(["'`])(?:\\.|(?!\1)[^\\])*(?:\1|\\?$)""")
 
 
 def _is_assert(line):
@@ -410,13 +410,37 @@ def _side(f, tag, path):
     return out
 
 
+def _lines(text):
+    """A file's lines as git and the languages count them: split on newlines only, not on form feeds or U+2028."""
+    return [l[:-1] if l.endswith("\r") else l for l in text.split("\n")]
+
+
+def _read_test(f, path, whole):
+    """A test file's changed code lines and what the change hides around them. Read from the diff alone, and, with
+    the whole files, from the top of each file too; keep the reading that finds the bigger loss. A base file that
+    the lexer reads as ending inside a string or comment is misread somewhere, so only its diff reading counts."""
+    def loss(g):
+        return (_asserts(g["minus"]) - _asserts(g["plus"]) + g["hidden"] +
+                _count(g["minus"], TEST_DEF) - _count(g["plus"], TEST_DEF) + g["hidden_tests"])
+    readings = [dict(f)]
+    if whole:
+        o_code, o_states, o_end = _scan(whole[0], path)
+        n_code, n_states, _ = _scan(whole[1], path)
+        if o_end is None:
+            readings.append(dict(f, old_code=o_code, new_code=n_code, old_states=o_states, new_states=n_states))
+    for g in readings:
+        g["minus"], g["plus"] = _side(g, "-", path), _side(g, "+", path)
+        g["hidden"], g["hidden_tests"], g["left_open"] = _hidden(g, path)
+    return max(reversed(readings), key=loss)  # on a tie, the whole-file reading
+
+
 def _hidden(f, path):
     """Asserts and tests lost on unchanged lines: a string or comment the change opens around them. With both whole
     files, the difference between the files' counts and the changed lines' counts; else the hunks' context lines.
     Also whether a hunk's new side ends inside a string or comment that its old side doesn't: code below it
     stops running, out of the diff's sight."""
-    if "old_lines" in f:
-        old, new = _code_lines(f["old_lines"], path), _code_lines(f["new_lines"], path)
+    if "old_code" in f:
+        old, new = f["old_code"], f["new_code"]
         files = (_asserts(old) - _asserts(new), _count(old, TEST_DEF) - _count(new, TEST_DEF))
         lines = (_asserts(f["minus"]) - _asserts(f["plus"]), _count(f["minus"], TEST_DEF) - _count(f["plus"], TEST_DEF))
         return files[0] - lines[0], files[1] - lines[1], False
@@ -676,17 +700,13 @@ def gate(diff_text, config=None, read=None):
     for f in files:
         if (TEST_PATH.search(f["new"]) or TEST_PATH.search(f["old"])) and (TEST_CODE.search(f["new"]) or TEST_CODE.search(f["old"])):
             path = f["new"] if TEST_CODE.search(f["new"]) else f["old"]
-            f = dict(f)
+            whole = None
             if read:
                 old = read("old", f["old"]) if f["status"] != "added" else ""
                 new = read("new", f["new"]) if f["status"] != "deleted" else ""
                 if old is not None and new is not None:
-                    f["old_lines"], f["new_lines"] = old.splitlines(), new.splitlines()
-                    f["old_states"] = _scan(f["old_lines"], path)[1]
-                    f["new_states"] = _scan(f["new_lines"], path)[1]
-            f["minus"], f["plus"] = _side(f, "-", path), _side(f, "+", path)
-            f["hidden"], f["hidden_tests"], f["left_open"] = _hidden(f, path)
-            tests.append(f)
+                    whole = (_lines(old), _lines(new))
+            tests.append(_read_test(f, path, whole))
     lost_tests = sum(_count(f["minus"], TEST_DEF) - _count(f["plus"], TEST_DEF) + f["hidden_tests"] for f in tests)
     lost_asserts = sum(_asserts(f["minus"]) - _asserts(f["plus"]) + f["hidden"] for f in tests)
     where = ", ".join(sorted({f["new"] for f in tests

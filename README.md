@@ -270,9 +270,12 @@ trust surface is the contracts, specs and build rules. We found no equivalent fo
   definition of the same name, a parametrize case removed, a skip moved from one test to another, or a check
   moved to a job that nothing requires. A shell script is checked for lost or softened check commands, not for
   other edits. Comments and strings are not code: a commented-out assert, threshold or check counts as removed, and
-  so does an assert wrapped in a string or block comment. With `--git`, test files are read whole, so a string
-  opened far from the asserts it hides still counts; with `--diff`, a hunk that starts inside a string is a guess
-  (the reading with the most asserts on the base side), and a string left open past a hunk is RED. Still not seen: a check made never to run (an `if:` that
+  so, in the common shapes, does an assert wrapped in a string or block comment. The lexer is small, not the
+  language's own: nested f-strings and some JavaScript regex literals holding quotes, backticks or `/*` are read
+  wrongly (adding such a regex can give a false `text-left-open`). With `--git`, test files are also read whole, so
+  a string opened far from the asserts it hides still counts; the bigger of the two readings' losses wins. With
+  `--diff`, a hunk that starts inside a string is a guess, and a string left open past a hunk is RED. Reading whole
+  files costs one `git cat-file` per test file. Still not seen: a check made never to run (an `if:` that
   is never true, `pytest --co`, `; true` after a check, `-k nothing`), asserts moved under a guard, or a root
   `pytest_*.py` plugin. In one run of
   changes holding more than 50 added asserts, edits in place aren't matched by similarity and show as replaced (READ).

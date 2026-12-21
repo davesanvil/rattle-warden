@@ -1035,6 +1035,33 @@ class SecurityRecheck(unittest.TestCase):
                                             "  const h = a / b / `\n  expect(add(0, 0)).toBe(0);\n  `;\n"))
         self.assertIn(("red", "asserts-removed"), codes(found))
 
+    def test_pr4b_n1_a_misread_base_file_falls_back_to_the_diff(self):
+        # The lexer reads `/`/` after `)` as a division and a template; the base file then "ends" inside it.
+        base = JS.replace('import { add } from "./calc.js";\n', 'import { add } from "./calc.js";\nif (ok) /`/.test(s);\n')
+        r = Repo(lambda r: r._write({"web/calc.test.js": base.replace("  expect(add(0, 0)).toBe(0);\n", "")}),
+                 base=dict(BASE, **{"web/calc.test.js": base}))
+        try:
+            self.assertIn(("red", "asserts-removed"), codes(r.findings(whole=True)))
+        finally:
+            r.close()
+
+    def test_pr4b_n2_only_newlines_split_lines(self):
+        for sep in ("\f", "\x85", "\u2028", "\x1c"):
+            with self.subTest(repr(sep)):
+                found = self.found(lambda r: r.edit("tests/test_calc.py", "    assert add(0.5, 0.5) == 1.0\n",
+                                                    "    pass  # gone %sassert add(0.5, 0.5) == 1.0\n" % sep))
+                self.assertIn(("red", "asserts-removed"), codes(found))
+
+    def test_pr4b_n3_many_escaped_quotes_stay_fast(self):
+        start = time.monotonic()
+        self.assertEqual(gate._asserts(['x = "' + '\\"' * 50000 + ' \\']), 0)
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_pr4b_n4_a_string_continued_with_a_backslash_is_not_code(self):
+        for mode, found in self.found_both(lambda r: r.edit("tests/test_calc.py", "    assert add(0.5, 0.5) == 1.0\n",
+                                                            '    _ = "\\\n    assert add(0.5, 0.5) == 1.0\\\n    "\n')).items():
+            self.assertIn(("red", "asserts-removed"), codes(found), mode)
+
     def test_n1_docstrings_and_strings_stay_clean(self):
         for name, change in {
             "docstring added": lambda r: r.edit("tests/test_calc.py", "def test_add():\n", 'def test_add():\n    """Adds."""\n'),

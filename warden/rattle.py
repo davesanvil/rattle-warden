@@ -9,6 +9,7 @@ can't place is reported rather than guessed.
 """
 
 import ast
+import collections
 import hashlib
 import re
 
@@ -441,13 +442,33 @@ def _parse_build(text, path):
             for t in stmt.targets:
                 if isinstance(t, ast.Name):
                     out["bindings"][t.id] = "= " + ast.unparse(stmt.value)
-    # Module-level constants, so `NO = False` then `proved = NO` reads as False, not as a name.
+    # Module-level constants, so `NO = False` then `proved = NO` reads as False, not as a name. Only a name bound
+    # once and never changed after: `K["proved"] = False`, `K |= ...` or `K.update(...)` leaves K computed.
+    bound, changed = collections.Counter(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            for t in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                for n in ast.walk(t):
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                        bound[n.id] += 1
+                    elif isinstance(n, (ast.Subscript, ast.Attribute)) and isinstance(n.value, ast.Name):
+                        changed.add(n.value.id)
+            if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+                changed.add(node.target.id)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+            changed.add(node.func.value.id)  # K.update(...), K.setdefault(...), L.append(...)
+        elif isinstance(node, (ast.For, ast.comprehension, ast.With, ast.NamedExpr)):
+            for n in ast.walk(node.target if not isinstance(node, ast.With) else ast.Tuple(
+                    [i.optional_vars for i in node.items if i.optional_vars], ast.Load())):
+                if isinstance(n, ast.Name):
+                    changed.add(n.id)
     env = {}
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            name = stmt.targets[0].id
             v = _literal(stmt.value)
-            if not (isinstance(v, dict) and "expr" in v and len(v) == 1):
-                env[stmt.targets[0].id] = v
+            if bound[name] == 1 and name not in changed and not (isinstance(v, dict) and "expr" in v and len(v) == 1):
+                env[name] = v
 
     def value(node):
         if isinstance(node, ast.Name) and node.id in env:

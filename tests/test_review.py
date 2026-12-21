@@ -345,6 +345,23 @@ class Mutations(unittest.TestCase):
         self.write("tools/build_rules/prelude_bazel", 'load("@rattle//bazel:rules.bzl", alias = "rattle_library")\n')
         self.assertFinding("red", "build-control")
 
+    def test_options_dict_changed_after_binding_is_red(self):
+        # Security re-check of PR #4 (99b13f0), N5: a dict read as its first literal hid a later `proved = False`.
+        for change in ('OPTS["proved"] = False', "OPTS |= {\"proved\": False}", 'OPTS.update({"proved": False})',
+                       'OPTS.setdefault("proved", False)', 'OPTS = OPTS | {"proved": False}'):
+            with self.subTest(change):
+                self.setUp()
+                self.edit("BUILD.bazel", 'load(', 'OPTS = {"visibility": ["//visibility:public"]}\n%s\n\nload(' % change)
+                self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    **OPTS,')
+                self.assertFinding("red", "computed")
+                self.tearDown()
+        self.setUp()
+
+    def test_options_dict_bound_once_stays_quiet(self):
+        self.edit("BUILD.bazel", 'load(', 'OPTS = {"visibility": ["//visibility:public"]}\n\nload(')
+        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    **OPTS,')
+        self.assertFalse([f for f in self.run_review() if f["level"] == "red"])
+
     def test_other_load_change_is_read(self):
         self.edit("BUILD.bazel", 'load(', 'load("//tools:extra.bzl", "helper")\nload(')
         self.assertFinding("read", "load")
