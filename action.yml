@@ -1,6 +1,9 @@
 name: rattle-warden
-description: Review the trust surface of a Rattle change and post it to the job summary
+description: Review a change's trust surface (Rattle) or what its checks still check (any repo), in the job summary
 inputs:
+  command:
+    description: diff (a Rattle change's contracts and proofs) or gate (tests, skips, CI and rule files in any repository)
+    default: diff
   base:
     description: Git ref to compare against
     default: ${{ github.event.pull_request.base.sha || 'HEAD~1' }}
@@ -18,7 +21,14 @@ runs:
         BASE: ${{ inputs.base }}
         HEAD_REF: ${{ inputs.head }}
         FAIL_ON: ${{ inputs.fail-on }}
+        COMMAND: ${{ inputs.command }}
         PYTHONPATH: ${{ github.action_path }}
       run: |
         set -o pipefail
-        python3 -m warden diff --git . "$BASE" "$HEAD_REF" --fail-on "$FAIL_ON" | tee -a "$GITHUB_STEP_SUMMARY"
+        case "$COMMAND" in
+          diff) set -- diff --git . "$BASE" "$HEAD_REF" ;;
+          # gate compares HEAD with where it left BASE, so the checkout needs history (fetch-depth: 0).
+          gate) set -- gate --git . "$BASE" "$HEAD_REF" ;;
+          *) echo "command must be diff or gate, not: $COMMAND" >&2; exit 2 ;;
+        esac
+        python3 -m warden "$@" --fail-on "$FAIL_ON" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -94,6 +94,48 @@ In GitHub Actions, on pull requests:
 For coding agents, [`skills/rattle-warden/SKILL.md`](skills/rattle-warden/SKILL.md) is an
 Agent Skill (the same format as upstream's skills) with the hand-off and review loop. Use it beside upstream's `rattle` and `antt` skills.
 
+## Any repository: `warden gate`
+
+Proofs are one kind of contract. Most repositories have others: tests and their asserts, skip markers,
+the CI steps that run them, coverage and warning thresholds, and files a team treats as rules. An agent
+that can't make a check pass can weaken the check, and the build still goes green. `warden gate` reads a
+pull request's diff and sorts those changes into the same piles. It is lexical and reads Python,
+JavaScript/TypeScript and GitHub Actions.
+
+| Change | Level |
+|---|---|
+| Tests or asserts removed, net across the whole change (moving them between files is not a loss) | RED |
+| An existing test skipped or marked xfail with no condition; `.only` / `fit` anywhere | RED |
+| A CI step made non-blocking (`continue-on-error`, `if: false`, `set +e`, a check command `\|\| true`, `--exit-zero`, `--no-verify`...) | RED |
+| Check commands removed from a workflow or `package.json` scripts; a workflow deleted | RED |
+| A coverage or warning threshold lowered or removed | RED |
+| A protected file deleted (`CODEOWNERS`, `.warden.json`, and the globs you list) | RED |
+| A conditional skip (`skipif`, `skipUnless`, `pytest.skip(...)`) added to an existing test file | READ |
+| Test files deleted, test support (`conftest.py`, fixtures, helpers) changed, a workflow changed | READ |
+| Lint or type suppressions added (`noqa`, `type: ignore`, `eslint-disable`, `@ts-ignore`, `nosec`...) | READ |
+| A protected file changed | READ |
+| A threshold raised | SKIP |
+
+```sh
+warden gate --git . origin/main HEAD          # report only: exits 0 unless you add --fail-on red
+warden gate --diff pr.diff --json
+```
+
+`.warden.json` at the repository root lists more protected files and noise to ignore:
+
+```json
+{"protected": ["docs/rules/*", "release/checks.py"], "ignore": ["vendor/*"]}
+```
+
+It is read from the **base** ref, so a pull request can't loosen the gate that judges it, and `ignore`
+never hides a protected file. In Actions, use `with: { command: gate, fail-on: never }` and
+`fetch-depth: 0`.
+
+Calibrated on 408 recent pull requests written mostly by coding agents across five private
+repositories: 5 RED (all real removals of tests, asserts or CI steps, each with a stated reason a
+reviewer should confirm), 80 READ, 323 clean, about 40 ms each. The first draft flagged 25; the 20 it
+dropped were conditional skips guarding new tests on a missing tool, and a `grep ... || true`.
+
 ## What it checks
 
 Every rule comes from Rattle's own documents; the source cites them.
@@ -149,6 +191,9 @@ trust surface is the contracts, specs and build rules. We found no equivalent fo
 - `verdict` reads rule settings statically; a setting computed at load time (a variable it can't resolve, `select()`) gives `no-verdict`.
 - Rattle itself is a research preview, "not security audited", with known holes; a `proved` label inherits
   its threat model (the x86/Linux model, the trusted front end, AnTT).
+- `gate` counts shapes, not meaning. It doesn't see an assert made weaker in place (`== 3` to `is not None`),
+  the code under test mocked out, a test renamed so the runner stops collecting it, or a check moved to a
+  job that nothing requires. It catches the common, cheap ways; a reviewer still owns the rest.
 
 ## Building the Rattle toolchain
 

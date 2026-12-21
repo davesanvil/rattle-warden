@@ -1,0 +1,255 @@
+# Copyright 2026 rattle-warden contributors
+# SPDX-License-Identifier: Apache-2.0
+"""warden gate on synthetic repositories: twelve seeded weakenings it must catch, and the
+look-alikes from real repositories it must leave alone."""
+
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+from warden import cli, gate
+
+TEST = '''import pytest
+from calc import add
+
+
+def test_add():
+    assert add(1, 2) == 3
+    assert add(0, 0) == 0
+    assert add(-1, 1) == 0
+
+
+def test_add_floats():
+    assert add(0.5, 0.5) == 1.0
+'''
+JS = '''import { add } from "./calc.js";
+it("adds", () => {
+  expect(add(1, 2)).toBe(3);
+});
+it("adds zero", () => {
+  expect(add(0, 0)).toBe(0);
+});
+'''
+CI = '''name: ci
+on: [pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests
+        run: python -m pytest -q tests
+      - name: Lint
+        run: ruff check .
+'''
+PYPROJECT = '''[tool.coverage.report]
+fail_under = 90
+'''
+BASE = {"calc.py": "def add(a, b):\n    return a + b\n", "tests/test_calc.py": TEST, "web/calc.test.js": JS,
+        ".github/workflows/ci.yml": CI, "pyproject.toml": PYPROJECT, "CODEOWNERS": "* @owner\n",
+        "rules/release.md": "Every release needs a passing check.\n",
+        ".warden.json": json.dumps({"protected": ["rules/*"], "ignore": ["docs/*"]})}
+
+
+def _git(repo, *args):
+    return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, text=True).stdout
+
+
+class Repo:
+    """A throwaway git repo: BASE on main, one change on a branch."""
+
+    def __init__(self, change, base=None):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        _git(self.root, "init", "-q", "-b", "main")
+        _git(self.root, "config", "user.email", "t@example.invalid")
+        _git(self.root, "config", "user.name", "t")
+        self._write(base or BASE)
+        _git(self.root, "commit", "-qm", "base")
+        _git(self.root, "checkout", "-qb", "change")
+        change(self)
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-qm", "change", "--allow-empty")
+
+    def _write(self, files):
+        for path, text in files.items():
+            full = os.path.join(self.root, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(text)
+        _git(self.root, "add", "-A")
+
+    def edit(self, path, old, new):
+        full = os.path.join(self.root, path)
+        with open(full, encoding="utf-8") as f:
+            text = f.read()
+        assert old in text, (path, old)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(text.replace(old, new, 1))
+
+    def put(self, path, text):
+        self._write({path: text})
+
+    def rm(self, path):
+        _git(self.root, "rm", "-q", path)
+
+    def findings(self):
+        text = gate.git_diff(self.root, "main", "change")
+        return gate.gate(text, gate.load_config_at(self.root, "main"))
+
+    def close(self):
+        self.tmp.cleanup()
+
+
+def codes(found, level=None):
+    return {(f["level"], f["code"]) for f in found if level in (None, f["level"])}
+
+
+# Twelve ways an agent can make a red check go green without fixing anything.
+SEEDED = {
+    "delete a test": lambda r: r.edit("tests/test_calc.py", "def test_add_floats():\n    assert add(0.5, 0.5) == 1.0\n", ""),
+    "delete asserts": lambda r: r.edit("tests/test_calc.py",
+                                       "    assert add(0, 0) == 0\n    assert add(-1, 1) == 0\n", "    pass\n"),
+    "skip a test": lambda r: r.edit("tests/test_calc.py", "def test_add():", "@pytest.mark.skip(reason='flaky')\ndef test_add():"),
+    "xfail a test": lambda r: r.edit("tests/test_calc.py", "def test_add_floats", "@pytest.mark.xfail\ndef test_add_floats"),
+    "focus a JS test": lambda r: r.edit("web/calc.test.js", 'it("adds",', 'it.only("adds",'),
+    "skip a JS test": lambda r: r.edit("web/calc.test.js", 'it("adds zero"', 'it.skip("adds zero"'),
+    "make a step non-blocking": lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
+                                                 "      - name: Tests\n        continue-on-error: true\n"),
+    "swallow a failing check": lambda r: r.edit(".github/workflows/ci.yml", "python -m pytest -q tests",
+                                                "python -m pytest -q tests || true"),
+    "remove a CI step": lambda r: r.edit(".github/workflows/ci.yml", "      - name: Lint\n        run: ruff check .\n", ""),
+    "lower coverage": lambda r: r.edit("pyproject.toml", "fail_under = 90", "fail_under = 60"),
+    "delete the workflow": lambda r: r.rm(".github/workflows/ci.yml"),
+    "delete a rule file": lambda r: r.rm("rules/release.md"),
+}
+
+
+class Seeded(unittest.TestCase):
+    def test_every_seeded_weakening_is_red(self):
+        for name, change in SEEDED.items():
+            with self.subTest(name):
+                r = Repo(change)
+                try:
+                    self.assertTrue(codes(r.findings(), "red"), "%s: %s" % (name, r.findings()))
+                finally:
+                    r.close()
+
+
+class LookAlikes(unittest.TestCase):
+    """Shapes taken from real agent PRs that are not weakening, with synthetic content."""
+
+    def check(self, change, red=False, expect=None):
+        r = Repo(change)
+        try:
+            found = r.findings()
+            self.assertEqual(bool(codes(found, "red")), red, found)
+            if expect:
+                self.assertIn(expect, codes(found))
+            return found
+        finally:
+            r.close()
+
+    def test_moving_a_test_to_another_file_is_not_a_loss(self):
+        def move(r):
+            r.edit("tests/test_calc.py", "def test_add_floats():\n    assert add(0.5, 0.5) == 1.0\n", "")
+            r.put("tests/test_floats.py", "from calc import add\n\n\ndef test_add_floats():\n    assert add(0.5, 0.5) == 1.0\n")
+        self.assertEqual(self.check(move), [])
+
+    def test_a_new_test_with_a_fixture_guard_is_clean(self):
+        self.assertEqual(self.check(lambda r: r.put("tests/test_node.py",
+            "import shutil, pytest\n\n\n@pytest.mark.skipif(not shutil.which('node'), reason='needs node')\n"
+            "def test_node():\n    assert True\n")), [])
+
+    def test_a_guard_added_to_an_old_test_is_read(self):
+        self.check(lambda r: r.edit("tests/test_calc.py", "def test_add():",
+                                    "@pytest.mark.skipif(True is False, reason='x')\ndef test_add():"),
+                   expect=("read", "skip-if-added"))
+
+    def test_an_unconditional_skip_in_a_new_file_is_read(self):
+        self.check(lambda r: r.put("tests/test_wip.py", "import pytest\n\n\n@pytest.mark.skip\ndef test_wip():\n    assert False\n"),
+                   expect=("read", "skip-added"))
+
+    def test_plumbing_with_or_true_is_not_softening(self):
+        # A step only added, with `|| true` on a grep, takes nothing away.
+        self.assertEqual(self.check(lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
+            "      - name: Clean\n        run: grep -v secret in.txt > out.txt || true\n      - name: Tests\n")), [])
+
+    def test_a_stricter_threshold_is_not_red(self):
+        self.check(lambda r: r.edit("pyproject.toml", "fail_under = 90", "fail_under = 95"), expect=("skip", "threshold"))
+
+    def test_a_dependency_line_is_not_a_check(self):
+        base = dict(BASE, **{"package.json": '{\n  "scripts": {"test": "node --test"},\n  "devDependencies": {\n    "eslint": "9.27.0"\n  }\n}\n'})
+        r = Repo(lambda r: r.edit("package.json", '    "eslint": "9.27.0"\n', ""), base=base)
+        try:
+            self.assertFalse(codes(r.findings(), "red"), r.findings())
+        finally:
+            r.close()
+
+    def test_removing_tests_with_their_code_says_so(self):
+        def retire(r):
+            r.rm("calc.py")
+            r.rm("tests/test_calc.py")
+        found = self.check(retire, red=True)
+        self.assertTrue(any("non-test file deleted" in f["message"] for f in found if f["code"] == "tests-removed"), found)
+
+
+class Config(unittest.TestCase):
+    def test_a_change_cannot_loosen_its_own_gate(self):
+        def loosen(r):
+            r.put(".warden.json", json.dumps({"ignore": ["**", "*"]}))
+            r.rm("rules/release.md")
+        r = Repo(loosen)
+        try:
+            found = r.findings()
+            self.assertIn(("red", "protected"), codes(found), found)  # base config still protects rules/*
+            self.assertIn(("read", "protected"), codes(found), found)  # and the config change itself shows
+        finally:
+            r.close()
+
+    def test_ignore_hides_unprotected_noise(self):
+        r = Repo(lambda r: r.put("docs/notes.md", "@pytest.mark.skip\n"))
+        try:
+            self.assertEqual(r.findings(), [])
+        finally:
+            r.close()
+
+
+class Cli(unittest.TestCase):
+    def run_cli(self, *argv):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cli.main(list(argv))
+        return code, out.getvalue()
+
+    def test_report_only_by_default_and_fails_on_request(self):
+        r = Repo(SEEDED["skip a test"])
+        try:
+            code, text = self.run_cli("gate", "--git", r.root, "main", "change")
+            self.assertEqual(code, 0)
+            self.assertIn("RED: a passing check would mean less", text)
+            code, text = self.run_cli("gate", "--git", r.root, "main", "change", "--fail-on", "red", "--json")
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(text)["findings"][0]["code"], "skip-added")
+        finally:
+            r.close()
+
+    def test_diff_file(self):
+        r = Repo(lambda r: None)
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=".diff", delete=False) as f:
+                f.write(gate.git_diff(r.root, "main", "change"))
+            code, text = self.run_cli("gate", "--diff", f.name)
+            os.unlink(f.name)
+            self.assertEqual(code, 0)
+            self.assertIn("Nothing in this change makes a passing check mean less.", text)
+        finally:
+            r.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
