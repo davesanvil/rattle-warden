@@ -118,7 +118,12 @@ def main(argv=None):
             base, head = "diff", a.diff
             text = sys.stdin.read() if a.diff == "-" else open(a.diff, encoding="utf-8", errors="replace").read()
             repo = None
-        config = gate.load_file(a.config) if a.config else gate.load_config_at(repo, base) if repo else None
+        try:
+            # A config that can't be read is an error: running without the protected paths would pass too much.
+            config = gate.load_file(a.config) if a.config else gate.load_config_at(repo, base) if repo else None
+        except (OSError, ValueError) as e:
+            sys.stderr.write("warden gate could not read its config: %s\n" % e)
+            return 3
         try:
             parsed = gate.parse_diff(text)
             if a.expect_files is not None and len(parsed) != a.expect_files:

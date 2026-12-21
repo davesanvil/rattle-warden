@@ -145,6 +145,8 @@ def parse_diff(text):
                    "minus": [], "plus": [], "minus_at": [], "plus_at": [], "binary": False, "hunks": 0, "mode": False,
                    "whole": False}
             files.append(cur)
+        elif not line.strip():
+            continue  # a blank line between files carries nothing
         elif cur is None:
             raise DiffError("line %d: text before the first file header" % n)
         elif HUNK.match(line):

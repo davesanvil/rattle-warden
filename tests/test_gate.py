@@ -473,6 +473,12 @@ class Cli(unittest.TestCase):
         os.unlink(f.name)
         self.assertIn("could not read the change", err.getvalue())
 
+    def test_a_missing_config_exits_3(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(self.run_cli("gate", "--diff", os.devnull, "--config", "/nonexistent/.warden.json")[0], 3)
+        self.assertIn("could not read its config", err.getvalue())
+
     def test_diff_file(self):
         r = Repo(lambda r: None)
         try:
