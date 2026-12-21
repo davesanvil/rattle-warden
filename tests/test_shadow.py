@@ -3,6 +3,7 @@
 """contrib/warden-shadow.py without the network: policy refusal, frozen and bounded digests, ack, cleaning, lock."""
 
 import contextlib
+import datetime
 import fcntl
 import hashlib
 import importlib.util
@@ -71,7 +72,7 @@ class Shadow(unittest.TestCase):
             manifest, configs, repos, warden, warden_rev = (os.path.join(self.tmp.name, "SHA256SUMS"),
                                                             os.path.join(self.tmp.name, "configs"), ["app"], HERE, "x")
         with self.assertRaisesRegex(RuntimeError, "does not match"):
-            shadow.policy(A)
+            shadow.policy(A, shadow.Clock(30))
 
     def test_a_digest_is_bounded_frozen_and_acked_exactly(self):
         lines = ["READ app#%d abc1234 ci-changed .github/workflows/x%d.yml" % (i, i) for i in range(55)]
@@ -99,9 +100,200 @@ class Shadow(unittest.TestCase):
             fcntl.flock(held, fcntl.LOCK_EX)
             self.assertEqual(self.call("ack", "x", "y"), (shadow.BUSY, ""))
 
-    def test_an_unseeded_repository_is_reported_not_scanned_from_the_start(self):
-        st = shadow.State(type("A", (), {"state_dir": os.path.join(self.tmp.name, "state")}))
-        self.assertEqual(st.data["watermark"], {})
+
+class Run(unittest.TestCase):
+    """cmd_run with GitHub, git and warden replaced: discovery windows, retries and the watermark."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved = {k: getattr(shadow, k) for k in ("quiet", "policy", "mirror_for", "search_page", "detail", "judge", "now")}
+        shadow.quiet = lambda: False
+        shadow.policy = lambda a, clock: "p" * 64
+        shadow.mirror_for = lambda a, repo, clock: "/nonexistent"
+        self.searches, self.details, self.judged = [], [], []
+        self.items, self.limit, self.broken = [], None, set()
+        self.incomplete, self.on_search, self.page_hook = False, None, None
+
+        def search_page(a, repo, lo, hi, page, clock):
+            self.searches.append((lo, hi, page))
+            if self.items is None:
+                raise RuntimeError("search down")
+            hits = sorted((i for i in self.items if shadow.iso(lo) <= i[1] <= shadow.iso(hi)), key=lambda i: i[1])
+            if self.on_search:
+                self.on_search()
+            if self.incomplete:
+                hits = hits[len(hits) // 2:]
+            rows = hits[(page - 1) * 100:page * 100]
+            if self.page_hook:
+                rows = self.page_hook(page, rows)
+            return rows, len(hits), self.incomplete
+
+        def detail(a, repo, n, clock):
+            self.details.append(n)
+            if self.limit is not None and len(self.details) > self.limit:
+                raise TimeoutError("budget")
+            if n in self.broken:
+                raise RuntimeError("detail down")
+            return {"number": n, "head": {"sha": "%040d" % n}, "base": {"sha": "b" * 40}, "changed_files": 1}
+
+        def judge(a, repo, mirror, pr, clock):
+            self.judged.append(pr["number"])
+            return [{"level": "red", "code": "tests-removed", "path": "t.py"}]
+
+        shadow.search_page, shadow.detail, shadow.judge = search_page, detail, judge
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(shadow, k, v)
+        self.tmp.cleanup()
+
+    def args(self):
+        a = type("A", (), {})()
+        a.state_dir, a.cache, a.repos, a.budget = os.path.join(self.tmp.name, "s"), self.tmp.name, ["app"], 240
+        os.makedirs(a.state_dir, exist_ok=True)
+        return a
+
+    def run_once(self, seeded=True):
+        a = self.args()
+        st = shadow.State(a)
+        if seeded:
+            st.data["watermark"].setdefault("app", "2026-12-01T00:00:00Z")
+        st.save()
+        with contextlib.redirect_stdout(io.StringIO()):
+            shadow.cmd_run(a)
+        return shadow.State(a).data
+
+    def test_an_unseeded_repository_is_refused_without_searching(self):
+        data = self.run_once(seeded=False)
+        self.assertEqual(self.searches, [])
+        self.assertTrue(any(l.startswith("ERROR not-seeded app") for l in data["queue"]), data["queue"])
+
+    def test_101_ties_all_get_judged_across_runs(self):
+        self.items = [(n, "2026-12-20T10:00:00Z") for n in range(1, 102)]
+        self.limit = 100  # the first run runs out of time after 100
+        self.run_once()
+        self.limit = None
+        self.run_once()
+        self.assertEqual(sorted(set(self.judged)), list(range(1, 102)))
+
+    def test_an_update_during_a_scan_cannot_shift_a_pr_past_it(self):
+        self.items = [(n, "2026-12-20T%02d:%02d:00Z" % (n // 60, n % 60)) for n in range(1, 103)]
+        moved = []
+
+        def move_first():
+            if not moved:  # after the first list is read, #1 is updated and jumps to the end
+                moved.append(1)
+                self.items[0] = (1, "2026-12-21T00:00:00Z")
+        self.on_search = move_first
+        self.run_once()
+        self.assertEqual(sorted(set(self.judged)), list(range(1, 103)))
+
+    def test_an_incomplete_list_holds_the_watermark_and_warns_once(self):
+        self.items = [(1, "2026-12-20T10:00:00Z"), (2, "2026-12-20T11:00:00Z")]
+        self.incomplete = True
+        self.run_once()
+        data = self.run_once()
+        self.assertEqual(data["watermark"]["app"], "2026-12-01T00:00:00Z")
+        self.assertEqual(sum(l.startswith("ERROR search-incomplete app: GitHub") for l in data["queue"]), 1)
+        self.assertEqual(sum(l.startswith("ERROR search-incomplete app: a look-back") for l in data["queue"]), 1)
+        self.incomplete = False
+        data = self.run_once()
+        self.assertEqual(sorted(set(self.judged)), [1, 2])
+        self.assertNotIn("app:incomplete", data["flags"])
+
+    def test_a_due_retry_runs_even_when_search_is_down(self):
+        self.items, self.broken = [(7, "2026-12-20T10:00:00Z")], {7}
+        self.run_once()
+        st = shadow.State(self.args())
+        st.data["retry"]["app#7"]["next_at"] = "2000-01-01T00:00:00Z"
+        st.save()
+        self.items, self.broken, self.details = None, set(), []
+        data = self.run_once()
+        self.assertEqual(self.details, [7])
+        self.assertNotIn("app#7", data["retry"])
+
+    def test_a_pull_request_is_tried_once_a_run_even_when_due_and_listed(self):
+        self.items, self.broken = [(7, "2026-12-20T10:00:00Z")], {7}
+        self.run_once()
+        st = shadow.State(self.args())
+        st.data["retry"]["app#7"]["next_at"] = "2000-01-01T00:00:00Z"
+        st.data["processed"], st.data["watermark"]["app"] = {}, "2026-12-01T00:00:00Z"
+        st.save()
+        data = self.run_once()
+        self.assertEqual(data["retry"]["app#7"]["tries"], 2)
+
+
+    def fixed_now(self, t):
+        shadow.now = lambda: self.clock[0]
+        self.clock = [shadow.parse(t)]
+
+    def test_ties_that_swap_across_pages_hold_the_watermark(self):
+        # Page 2 repeats a page-1 row in place of #101: 101 rows for 101 PRs, but only 100 distinct.
+        self.items = [(n, "2026-12-20T10:00:00Z") for n in range(1, 102)]
+        self.page_hook = lambda page, rows: [(100, "2026-12-20T10:00:00Z")] if page == 2 else rows
+        data = self.run_once()
+        self.assertLess(data["watermark"]["app"], "2026-12-20T10:00:00Z")  # waits before the tied second
+        self.assertNotIn(101, self.judged)
+        self.assertEqual(sum(l.startswith("ERROR search-incomplete app: GitHub") for l in data["queue"]), 1)
+        self.page_hook = None
+        data = self.run_once()
+        self.assertIn(101, self.judged)
+        self.assertNotIn("app:incomplete", data["flags"])
+
+    def test_dense_ties_inside_the_look_back_do_not_stall_discovery(self):
+        self.fixed_now("2026-12-20T11:00:00Z")
+        self.items = [(n, "2026-12-20T10:50:00Z") for n in range(1, 102)]
+        self.run_once()
+        self.assertEqual(sorted(set(self.judged)), list(range(1, 102)))
+        self.searches, self.judged = [], []
+        self.clock[0] = shadow.parse("2026-12-20T12:00:00Z")
+        self.items.append((102, "2026-12-20T11:30:00Z"))
+        self.run_once()
+        self.assertEqual(self.judged, [102])
+        self.assertLessEqual(len(self.searches), 6, self.searches)
+
+    def test_the_run_end_is_fixed_while_searches_take_time(self):
+        self.fixed_now("2026-12-20T11:00:00Z")
+
+        def tick():
+            self.clock[0] += datetime.timedelta(seconds=1.1)
+        self.on_search = tick
+        data = self.run_once()
+        self.assertLessEqual(len(self.searches), 2, self.searches)
+        self.assertEqual(data["watermark"]["app"], "2026-12-20T10:55:00Z")
+
+    def test_windows_start_after_the_watermark_and_reach_a_single_second(self):
+        self.fixed_now("2026-12-20T11:00:00Z")
+        self.items = [(n, "2026-12-20T10:00:00Z") for n in range(1, 102)] + [(500, "2026-12-20T10:00:01Z")]
+        self.run_once()
+        self.assertEqual(sorted(set(self.judged)), list(range(1, 102)) + [500])
+        forward = [s for s in self.searches if s[0] > shadow.parse("2026-12-01T00:00:00Z")]
+        self.assertTrue(any(lo == hi for lo, hi, _ in forward), forward)
+
+
+    def test_a_partial_look_back_is_retried_until_whole(self):
+        # Run 1 judges #1-100. #101 is then indexed late, inside the look-back, and a duplicate row hides it.
+        self.fixed_now("2026-12-20T11:00:00Z")
+        self.items = [(n, "2026-12-20T10:50:00Z") for n in range(1, 101)]
+        self.run_once()
+        self.items.append((101, "2026-12-20T10:50:00Z"))
+        self.page_hook = lambda page, rows: [(100, "2026-12-20T10:50:00Z")] if page == 2 else rows
+        self.clock[0] = shadow.parse("2026-12-20T12:00:00Z")
+        self.items.append((102, "2026-12-20T11:30:00Z"))
+        data = self.run_once()
+        self.assertIn(102, self.judged)
+        self.assertNotIn(101, self.judged)
+        self.assertEqual(data["watermark"]["app"], "2026-12-20T11:55:00Z")  # forward discovery moved on
+        self.assertEqual(data["lookback"]["app"], [["2026-12-20T10:45:00Z", "2026-12-20T10:55:00Z"]])
+        # Run 3: the current look-back is a later span and comes back whole; the owed span is retried and #101 judged.
+        self.page_hook = None
+        self.clock[0] = shadow.parse("2026-12-20T13:00:00Z")
+        data = self.run_once()
+        self.assertEqual(self.judged.count(101), 1)
+        self.assertEqual(sorted(self.judged).count(50), 1)  # earlier verdicts kept, nothing judged twice
+        self.assertNotIn("app", data["lookback"])
+        self.assertNotIn("app:overlap-incomplete", data["flags"])
+        self.assertEqual(sum(l.startswith("ERROR search-incomplete app: a look-back") for l in data["queue"]), 1)
 
 
 if __name__ == "__main__":
