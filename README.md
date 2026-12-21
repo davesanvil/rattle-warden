@@ -154,15 +154,15 @@ JavaScript/TypeScript and GitHub Actions.
 |---|---|
 | Tests or asserts removed, net across the whole change (moving them between files is not a loss); commented-out asserts count as removed | RED |
 | A test switched off from inside (`__test__ = False`, `raise SkipTest`, `if False:`), or a test file or workflow renamed so it stops being collected or run | RED |
-| An existing test skipped or marked xfail with no condition; `.only` / `fit` anywhere | RED |
-| A CI step made non-blocking (`continue-on-error`, `if: false`, `set +e`, `exit 0`, `shell: bash {0}`, `*_ADDOPTS`, a check command `\|\| true`, `--exit-zero`, `--no-verify`...) | RED |
-| Check commands removed from a workflow or `package.json` scripts; a workflow deleted | RED |
+| An existing test skipped or marked xfail with no condition (a skip that moves with its test to another file is not new); `.only` / `fit` anywhere | RED |
+| A CI step made non-blocking (`continue-on-error` set to anything but `false`, `if: false`, `set +e`, `exit 0`, `shell: bash {0}`, a `*_ADDOPTS` that narrows what runs, a check command `\|\| true`, `--exit-zero`, `--no-verify`...) | RED |
+| Check commands removed (counted per command, so `pytest && ruff check .` to `pytest` is one) from a workflow, a composite action (`.github/actions/**/action.yml`), `.pre-commit-config.yaml`, a shell script, `noxfile.py`, a Makefile or `package.json` scripts; a workflow deleted | RED |
 | A coverage or warning threshold lowered or removed | RED |
 | A protected file deleted (`CODEOWNERS`, `.warden.json`, `.gitattributes`, and the globs you list) | RED |
-| A conditional skip (`skipif`, `skipUnless`, `pytest.skip(...)`) added to an existing test file | READ |
-| Test files deleted, test support (`conftest.py`, fixtures, helpers) changed, a workflow changed | READ |
-| Asserts removed and not found again, or edited until they check less (`== 3` dropped, `or True`, `.toBe(3)` dropped), even when the totals balance; tests gone by name; a check command changed in place; a binary test file changed | READ |
-| Any workflow change; pytest, coverage, lint or type config that narrows what runs (`addopts`, `testpaths`, `omit`, `--ignore`, `"strict": false`, a rule set `off`); a threshold set in a new config file | READ |
+| A conditional skip (`skipif`, `skipUnless`, `pytest.skip(...)`, `xfail(condition)`) added to an existing test file; an unconditional skip on a test that is itself new | READ |
+| Test files deleted, test support (`conftest.py`, fixtures, helpers) changed or deleted, a workflow changed | READ |
+| Asserts removed and not found again, or edited until they check less (`== 3` dropped, `or True`, `.toBe(3)` dropped, a value compared with itself), even when the totals balance; tests gone by name; a check command changed in place; a binary test file changed | READ |
+| Any workflow, composite action or pre-commit change; `exit 0` or `set +e` added to an existing shell script; a scanner's ignore list or rules (`.gitleaksignore`, `.gitleaks.toml`, `.semgrepignore`) added or changed; pytest, coverage, lint or type config that narrows what runs (`addopts`, `testpaths`, `omit`, `--ignore`, `"strict": false`, a rule set `off`); a threshold set in a new config file | READ |
 | Lint or type suppressions added (`noqa`, `type: ignore`, `eslint-disable`, `@ts-ignore`, `nosec`...) | READ |
 | A protected file changed | READ |
 | A threshold raised | SKIP |
@@ -264,7 +264,10 @@ trust surface is the contracts, specs and build rules. We found no equivalent fo
   its threat model (the x86/Linux model, the trusted front end, AnTT).
 - `gate` counts shapes, not meaning. It doesn't see the code under test mocked out, a test shadowed by a second
   definition of the same name, a parametrize case removed, a skip moved from one test to another, or a check
-  moved to a job that nothing requires. It catches the common, cheap ways; a reviewer still owns the rest.
+  moved to a job that nothing requires. A shell script is checked for lost or softened check commands, not for
+  other edits. Comments are not code: a commented-out assert, threshold or check counts as removed. In one run of
+  changes holding more than 50 added asserts, edits in place aren't matched by similarity and show as replaced (READ).
+  It catches the common, cheap ways; a reviewer still owns the rest.
 - It reads the diff with `--text --no-ext-diff --no-textconv`, so `.gitattributes` can't hide content. With
   `--diff FILE`, a cut between two hunks of one file can't be seen from the text; use `--git`, or pass
   `--expect-files` and compare line counts with your forge.
