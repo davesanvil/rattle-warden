@@ -26,3 +26,14 @@ jobs:
         run: python -m unittest discover -s tests -t . -v
       - name: Shell
         run: bash -n toolchain/rattle-toolchain.sh
+  action:
+    # Runs this repo's own Action on its last commit, so a broken action.yml fails CI.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: ./
+        with:
+          base: HEAD~1
+          fail-on: never
