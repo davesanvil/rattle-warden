@@ -1,0 +1,256 @@
+# Copyright 2026 rattle-warden contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Each test edits the ledger fixture the way a careless or shortcut-seeking author might,
+and checks that the warden puts the change at the right level."""
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from warden import review, source
+from warden.cli import main
+
+FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "ledger")
+
+
+class Mutations(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.base = os.path.join(self.tmp, "base")
+        self.head = os.path.join(self.tmp, "head")
+        shutil.copytree(FIXTURE, self.base)
+        shutil.copytree(FIXTURE, self.head)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def edit(self, path, old, new):
+        full = os.path.join(self.head, path)
+        with open(full, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn(old, text, "fixture lacks the text this test edits")
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(text.replace(old, new, 1))
+
+    def write(self, path, text):
+        full = os.path.join(self.head, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def run_review(self):
+        return review.review(source.Folder(self.base), source.Folder(self.head))["findings"]
+
+    def assertFinding(self, level, code, findings=None):
+        findings = self.run_review() if findings is None else findings
+        hits = [f for f in findings if f["level"] == level and f["code"] == code]
+        self.assertTrue(hits, "wanted %s/%s, got %s" % (level, code, [(f["level"], f["code"], f["message"]) for f in findings]))
+        return hits
+
+    # Nothing changed
+    def test_identical_trees_are_clean(self):
+        self.assertEqual(self.run_review(), [])
+
+    def test_comment_only_change_is_clean(self):
+        self.edit("src/lib.rt", "/// The largest balance", "/// The biggest balance")
+        self.assertEqual(self.run_review(), [])
+
+    # Weakening a public promise
+    def test_removed_ensures_is_red(self):
+        self.edit("src/lib.rt", "    ensures none { result ≡ None → balance < amount }\n", "")
+        self.assertFinding("red", "clause-removed")
+
+    def test_added_requires_is_red(self):
+        self.edit("src/lib.rt", "    ensures some {", "    requires { amount < 10 }\n    ensures some {")
+        self.assertFinding("red", "requires-added")
+
+    def test_vacuous_ensures_is_red(self):
+        self.edit("src/lib.rt", "ensures { result ≡ balance + amount }", "ensures { ⊤ }")
+        self.assertFinding("red", "clause-changed")
+
+    def test_impossible_requires_is_red(self):
+        self.edit("src/lib.rt", "requires { balance + amount ≤ specs.cap }", "requires { ⊥ }")
+        self.assertFinding("red", "clause-changed")
+
+    def test_panics_allowed_is_red(self):
+        self.edit("src/lib.rt", "panics_only_if { ⊥ }", "panics_only_if { amount ≡ 0 }")
+        self.assertFinding("red", "clause-changed")
+
+    def test_lost_total_is_red(self):
+        self.edit("src/lib.rt", "#[total]\n#[never_panics]\npub fn deposit", "#[never_panics]\npub fn deposit")
+        hits = self.assertFinding("red", "attr-lost")
+        self.assertIn("total", hits[0]["message"])
+
+    def test_gained_partial_is_red(self):
+        self.edit("src/lib.rt", "#[total]\npub fn withdraw", "#[partial]\npub fn withdraw")
+        codes = {f["code"] for f in self.run_review() if f["level"] == "red"}
+        self.assertEqual(codes, {"attr-lost", "attr-gained"})
+
+    def test_crate_lost_total_is_red(self):
+        self.edit("src/lib.rt", "#![total]\n", "")
+        self.assertFinding("red", "crate-attrs")
+
+    def test_trait_contract_is_public(self):
+        self.edit("src/lib.rt", "ensures { result ≤ specs.cap };", ";")
+        self.assertFinding("red", "clause-removed")
+
+    def test_changed_ensures_is_read_with_before_and_after(self):
+        self.edit("src/limits.rt", "ensures { result ≤ hi }", "ensures { result ≤ hi + 1 }")
+        hit = self.assertFinding("read", "clause-changed")[0]
+        self.assertEqual((hit["before"], hit["after"]), ("result ≤ hi", "result ≤ hi + 1"))
+
+    def test_new_clause_is_read(self):
+        self.edit("src/limits.rt", "ensures { result ≤ hi }", "ensures { result ≤ hi }\n    ensures low { result ≤ x }")
+        self.assertFinding("read", "clause-added")
+
+    def test_removed_requires_is_read(self):
+        self.edit("src/lib.rt", "    requires { balance + amount ≤ specs.cap }\n", "")
+        self.assertFinding("read", "requires-removed")
+
+    # What needs no reading
+    def test_code_change_under_same_contract_is_skip(self):
+        self.edit("src/limits.rt", "if x > hi { hi } else { x }", "x.min(hi)")
+        findings = self.run_review()
+        self.assertEqual([(f["level"], f["code"]) for f in findings], [("skip", "code")])
+
+    def test_private_fn_contract_change_is_skip(self):
+        self.edit("src/lib.rt", "ensures { result ≡ x }", "ensures { ⊤ }")
+        findings = self.run_review()
+        self.assertEqual([(f["level"], f["code"]) for f in findings], [("skip", "internal")])
+
+    def test_proof_change_is_skip(self):
+        self.edit("proofs/Lib.antt", "(auto)", "(auto, drop_next)")
+        self.assertEqual([(f["level"], f["code"]) for f in self.run_review()], [("skip", "proof")])
+
+    # Trust moved out of the proofs
+    def test_spec_change_is_read_with_diff(self):
+        self.edit("specs/Lib.antt", "1000000", "2000000")
+        hit = self.assertFinding("read", "spec")[0]
+        self.assertIn("+abbrev pub cap : ℕ = 2000000", hit["after"])
+
+    def test_axiom_in_proofs_is_red(self):
+        self.write("proofs/Cheat.antt", "axiom pub anything : ⊥\n")
+        self.assertFinding("red", "axiom-declared")
+
+    def test_foreign_contract_change_is_red(self):
+        self.edit("src/lib.rt", "ensures { result ≡ 0 };", "ensures { result ≡ code };")
+        self.assertFinding("red", "foreign-contract")
+
+    def test_foreign_link_name_change_is_red(self):
+        self.edit("src/lib.rt", '"audit_log"', '"audit_log2"')
+        self.assertFinding("red", "foreign-contract")
+
+    def test_proved_false_is_red(self):
+        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    proved = False,')
+        self.assertFinding("red", "proved-false")
+
+    def test_code_change_in_unproved_crate_is_red(self):
+        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    proved = False,')
+        self.edit("src/limits.rt", "if x > hi { hi } else { x }", "x")
+        self.assertFinding("red", "uncovered-code")
+
+    def test_unproved_module_is_red_and_uncovers_its_code(self):
+        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    unproved = ["limits"],')
+        self.edit("src/limits.rt", "if x > hi { hi } else { x }", "x")
+        findings = self.run_review()
+        self.assertFinding("red", "unproved", findings)
+        self.assertFinding("red", "uncovered-code", findings)
+
+    def test_new_axioms_in_rule_are_red(self):
+        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    axioms = ["Prim.Axiom.lem"],')
+        self.assertFinding("red", "axioms")
+
+    def test_foreign_deps_are_red(self):
+        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    cc_deps = [],')
+        self.assertFinding("red", "foreign-code")
+
+    def test_proves_on_build_off_is_red(self):
+        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    proves_on_build = False,')
+        self.assertFinding("red", "proves-on-build")
+
+    def test_shared_cache_is_red(self):
+        self.write(".bazelrc", "build --disk_cache=/tmp/shared\n")
+        self.assertFinding("red", "build-config")
+
+    def test_swapped_compiler_is_red(self):
+        self.write(".bazelrc", "build --@rattle//bazel:rattle=//my:compiler\n")
+        self.assertFinding("red", "build-config")
+
+
+class Links(unittest.TestCase):
+    """Upstream links crate sources into third_party/; a change to the target must show at the link."""
+
+    def make(self, root):
+        os.makedirs(os.path.join(root, "third_party", "src"))
+        shutil.copytree(FIXTURE, os.path.join(root, "crate"))
+        os.rename(os.path.join(root, "crate", "src", "limits.rt"), os.path.join(root, "third_party", "src", "limits.rt"))
+        os.symlink("../../third_party/src/limits.rt", os.path.join(root, "crate", "src", "limits.rt"))
+
+    def weaken(self, root):
+        path = os.path.join(root, "third_party", "src", "limits.rt")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text.replace("    ensures { result ≤ hi }\n", ""))
+
+    def check(self, findings):
+        reds = [(f["path"], f["code"]) for f in findings if f["level"] == "red"]
+        self.assertEqual(reds, [("crate/src/limits.rt", "clause-removed")])
+
+    def test_folders(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            base, head = os.path.join(tmp, "a"), os.path.join(tmp, "b")
+            self.make(base)
+            self.make(head)
+            self.weaken(head)
+            self.check(review.review(source.Folder(base), source.Folder(head))["findings"])
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_git(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            self.make(tmp)
+            git = ["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+            subprocess.run(git[:3] + ["init", "-q", "-b", "main"], check=True)
+            subprocess.run(git + ["add", "-A"], check=True)
+            subprocess.run(git + ["commit", "-qm", "base"], check=True)
+            self.weaken(tmp)
+            subprocess.run(git + ["commit", "-qam", "weaken"], check=True)
+            self.check(review.review(source.GitCommit(tmp, "HEAD~1"), source.GitCommit(tmp, "HEAD"))["findings"])
+        finally:
+            shutil.rmtree(tmp)
+
+
+class Cli(unittest.TestCase):
+    def test_git_mode_and_exit_codes(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            repo = os.path.join(tmp, "repo")
+            shutil.copytree(FIXTURE, repo)
+            git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+            subprocess.run(git[:3] + ["init", "-q", "-b", "main"], check=True)
+            subprocess.run(git + ["add", "-A"], check=True)
+            subprocess.run(git + ["commit", "-qm", "base"], check=True)
+            path = os.path.join(repo, "src", "limits.rt")
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text.replace("    ensures { result ≤ hi }\n", ""))
+            subprocess.run(git + ["commit", "-qam", "weaken"], check=True)
+            devnull = open(os.devnull, "w")
+            import contextlib
+            with contextlib.redirect_stdout(devnull):
+                self.assertEqual(main(["diff", "--git", repo, "HEAD~1", "HEAD"]), 2)
+                self.assertEqual(main(["diff", "--git", repo, "HEAD~1", "HEAD~1"]), 0)
+                self.assertEqual(main(["diff", "--git", repo, "HEAD~1", "HEAD", "--fail-on", "never"]), 0)
+            devnull.close()
+        finally:
+            shutil.rmtree(tmp)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,367 @@
+# Copyright 2026 rattle-warden contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Compare the trust surface of two trees and sort every change into red, read or skip.
+
+red:  the change can make a passing build mean less (a weaker promise, a new assumption,
+      a skipped proof). A person decides whether it is right.
+read: the promise changed, so a person reads the before and after. Nothing else needs reading.
+skip: checked by AnTT when the build passes (proofs, code behind an unchanged contract).
+"""
+
+import difflib
+import posixpath
+
+from . import rattle
+
+RED, READ, SKIP = "red", "read", "skip"
+LEVELS = {RED: 2, READ: 1, SKIP: 0}
+
+# A body that says nothing. `⊤` is AnTT's trivially true proposition.
+VACUOUS = {"⊤", "Lift ⊤", "tt", "Unit", "Unit {0}"}
+IMPOSSIBLE = {"⊥", "Lift ⊥"}
+
+
+def finding(level, code, path, message, line=None, before=None, after=None):
+    f = {"level": level, "code": code, "path": path, "message": message}
+    if line:
+        f["line"] = line
+    if before is not None:
+        f["before"] = before
+    if after is not None:
+        f["after"] = after
+    return f
+
+
+def _crate_dir(path, files):
+    """The nearest folder above path with a BUILD file, or None."""
+    d = posixpath.dirname(path)
+    while True:
+        for name in ("BUILD.bazel", "BUILD"):
+            if posixpath.join(d, name).lstrip("/") in files:
+                return d
+        if not d:
+            return None
+        d = posixpath.dirname(d)
+
+
+def _role(path, crate):
+    """code, spec, proof or other, from the crate layout in docs/REFERENCE.md."""
+    rel = path[len(crate) + 1:] if crate else path
+    top = rel.split("/", 1)[0]
+    return {"src": "code", "specs": "spec", "lemmas": "spec", "proofs": "proof"}.get(top, "other"), rel
+
+
+def _module(rel):
+    """src/mem/unproved.rt -> mem-unproved, the form `unproved = [...]` uses."""
+    stem = rel[len("src/"):].rsplit(".", 1)[0]
+    parts = [p for p in stem.split("/") if p not in ("mod",)]
+    if parts in (["lib"], ["main"]):
+        return ""
+    return "-".join(parts)
+
+
+class Side:
+    """One tree, with cached reads and parses."""
+
+    def __init__(self, tree):
+        self.tree = tree
+        self.files = tree.files()
+        self._text, self._rt, self._build = {}, {}, {}
+
+    def text(self, path):
+        if path not in self.files:
+            return ""
+        if path not in self._text:
+            self._text[path] = self.tree.read(path)
+        return self._text[path]
+
+    def rt(self, path):
+        if path not in self._rt:
+            self._rt[path] = rattle.parse_rt(self.text(path), path) if path in self.files else \
+                {"crate_attrs": [], "functions": [], "ghosts": [], "warnings": []}
+        return self._rt[path]
+
+    def build(self, crate):
+        if crate not in self._build:
+            rules = {}
+            for name in ("BUILD.bazel", "BUILD"):
+                p = posixpath.join(crate, name).lstrip("/")
+                if p in self.files:
+                    rules.update(rattle.parse_build(self.text(p), p)["rules"])
+            self._build[crate] = rules
+        return self._build[crate]
+
+    def coverage(self, crate):
+        """(proved, unproved modules) for a crate: proved unless every rule there says proved = False."""
+        rules = [r for r in self.build(crate).values() if "name" in r["kwargs"]]
+        if not rules:
+            return True, set()
+        proved = any(r["kwargs"].get("proved", True) is not False for r in rules)
+        unproved = set()
+        for r in rules:
+            for key in ("unproved", "unproved_tests"):
+                v = r["kwargs"].get(key)
+                if isinstance(v, (list, tuple)):
+                    unproved.update(x for x in v if isinstance(x, str))
+        return proved, unproved
+
+
+def _clause_key(c):
+    return (c["kind"], c["label"])
+
+
+def _review_fn(path, before, after, covered):
+    """Findings for one function. before or after may be None (added or removed)."""
+    out = []
+    fn = after or before
+    where = "%s %s" % ("foreign fn" if fn["foreign"] else "fn", fn["id"])
+    line = (after or before)["line"]
+
+    if fn["foreign"]:
+        # docs/THREAT_MODEL.md: each foreign function's contract becomes an axiom.
+        if before is None or after is None or any(before[k] != after[k] for k in ("clauses", "signature", "attrs")):
+            out.append(finding(RED, "foreign-contract", path,
+                               "%s: a foreign function's contract is an axiom of every program that calls it" % where,
+                               line, _show(before), _show(after)))
+        return out
+
+    surface = fn["public"] or fn["test"]
+    if not surface:
+        if before and after and _same(before, after):
+            return out
+        if covered:
+            out.append(finding(SKIP, "internal", path, "%s: internal, its callers' proofs check it" % where, line))
+        else:
+            out.append(finding(RED, "uncovered-code", path,
+                               "%s: changed in code that no proof covers (proved = False or an unproved module)" % where, line))
+        return out
+
+    if before is None:
+        level = READ if after["clauses"] else SKIP
+        out.append(finding(level, "new-promise", path, "%s: new public function%s" %
+                           (where, "; read its contract" if after["clauses"] else " with no contract"), line, None, _show(after)))
+        return out
+    if after is None:
+        out.append(finding(READ, "removed", path, "%s: public function removed" % where, line, _show(before), None))
+        return out
+
+    # Attributes: losing #[total] or gaining #[partial] lets the function run forever or panic.
+    bn, an = rattle.attr_names(before["attrs"]), rattle.attr_names(after["attrs"])
+    lost, gained = bn - an, an - bn
+    for a in sorted(lost & rattle.STRENGTH_ATTRS):
+        out.append(finding(RED, "attr-lost", path, "%s: lost #[%s]" % (where, a), line))
+    for a in sorted(gained & rattle.WEAKENING_ATTRS):
+        out.append(finding(RED, "attr-gained", path, "%s: gained #[%s]" % (where, a), line))
+    quiet = {"inline", "cold", "doc", "allow", "track_caller"}
+    ba = {a for a in before["attrs"] if rattle.attr_names([a]) - quiet - rattle.STRENGTH_ATTRS - rattle.WEAKENING_ATTRS}
+    aa = {a for a in after["attrs"] if rattle.attr_names([a]) - quiet - rattle.STRENGTH_ATTRS - rattle.WEAKENING_ATTRS}
+    if ba != aa:
+        out.append(finding(READ, "attrs", path, "%s: attributes changed: %s" % (where, ", ".join(
+            ["-#[%s]" % a for a in sorted(ba - aa)] + ["+#[%s]" % a for a in sorted(aa - ba)])), line))
+
+    if before["signature"] != after["signature"]:
+        out.append(finding(READ, "signature", path, "%s: signature changed" % where, line, before["signature"], after["signature"]))
+
+    b = {}
+    for c in before["clauses"]:
+        b.setdefault(_clause_key(c), []).append(c["body"])
+    a = {}
+    for c in after["clauses"]:
+        a.setdefault(_clause_key(c), []).append(c["body"])
+    for key in sorted(set(b) | set(a)):
+        kind, label = key
+        name = kind + (" " + label if label else "")
+        olds, news = b.get(key, []), a.get(key, [])
+        if olds == news:
+            continue
+        if not olds:
+            if kind.startswith("requires"):
+                out.append(finding(RED, "requires-added", path, "%s: new precondition `%s`; callers now owe more" % (where, name),
+                                   line, None, " ".join(news)))
+            else:
+                out.append(finding(READ, "clause-added", path, "%s: new clause `%s`" % (where, name), line, None, " ".join(news)))
+            continue
+        if not news:
+            if kind.startswith("requires"):
+                out.append(finding(READ, "requires-removed", path, "%s: precondition `%s` removed (a stronger promise)" % (where, name),
+                                   line, " ".join(olds), None))
+            else:
+                out.append(finding(RED, "clause-removed", path, "%s: clause `%s` removed; the function promises less" % (where, name),
+                                   line, " ".join(olds), None))
+            continue
+        old, new = " ".join(olds), " ".join(news)
+        if kind.startswith("requires") and new in IMPOSSIBLE:
+            msg, level = "precondition is now impossible, so the proof holds vacuously", RED
+        elif not kind.startswith("requires") and kind != "ghost" and new in VACUOUS:
+            msg, level = "clause now says nothing", RED
+        elif kind == "panics_only_if" and old in IMPOSSIBLE:
+            msg, level = "could not panic before, and now may", RED
+        else:
+            msg, level = "clause changed; compare before and after", READ
+        out.append(finding(level, "clause-changed", path, "%s: `%s` %s" % (where, name, msg), line, old, new))
+
+    if not out and before["body"] != after["body"]:
+        if covered:
+            out.append(finding(SKIP, "code", path, "%s: code changed under the same contract; the proof checks it" % where, line))
+        else:
+            out.append(finding(RED, "uncovered-code", path, "%s: code changed and no proof covers it" % where, line))
+    return out
+
+
+def _same(a, b):
+    """Equal apart from where the function sits in the file."""
+    return {k: v for k, v in a.items() if k != "line"} == {k: v for k, v in b.items() if k != "line"}
+
+
+def _show(fn):
+    if not fn:
+        return None
+    parts = ["#[%s]" % a for a in fn["attrs"]] + [fn["signature"]]
+    parts += ["%s%s { %s }" % (c["kind"], " " + c["label"] if c["label"] else "", c["body"]) for c in fn["clauses"]]
+    return "\n".join(parts)
+
+
+def _review_rt(path, base, head, covered):
+    out = []
+    old, new = base.rt(path), head.rt(path)
+    for w in new["warnings"]:
+        out.append(finding(READ, "unread", path, w + "; review that part by hand"))
+    if old["crate_attrs"] != new["crate_attrs"]:
+        lost = set(old["crate_attrs"]) - set(new["crate_attrs"])
+        gained = set(new["crate_attrs"]) - set(old["crate_attrs"])
+        level = RED if "total" in lost or any(a.startswith("dialect") for a in gained) else READ
+        out.append(finding(level, "crate-attrs", path, "crate attributes changed: %s" % ", ".join(
+            ["-" + a for a in sorted(lost)] + ["+" + a for a in sorted(gained)]), None,
+            ", ".join(old["crate_attrs"]), ", ".join(new["crate_attrs"])))
+    if old["ghosts"] != new["ghosts"]:
+        out.append(finding(READ, "ghost", path, "module-level ghost block changed; contracts read these names",
+                           None, "\n".join(g["body"] for g in old["ghosts"]), "\n".join(g["body"] for g in new["ghosts"])))
+    olds = {f["id"]: f for f in old["functions"]}
+    news = {f["id"]: f for f in new["functions"]}
+    for fid in sorted(set(olds) | set(news), key=lambda k: (news.get(k) or olds.get(k))["line"]):
+        out.extend(_review_fn(path, olds.get(fid), news.get(fid), covered))
+    return out
+
+
+def _text_diff(old, new, limit=60):
+    lines = list(difflib.unified_diff(old.splitlines(), new.splitlines(), "before", "after", lineterm="", n=1))[2:]
+    if len(lines) > limit:
+        lines = lines[:limit] + ["... %d more lines" % (len(lines) - limit)]
+    return "\n".join(lines)
+
+
+def _review_antt(path, role, base, head):
+    out = []
+    old, new = base.text(path), head.text(path)
+    added = sorted(set(rattle.antt_axioms(new)) - set(rattle.antt_axioms(old)))
+    if added:
+        out.append(finding(RED, "axiom-declared", path, "declares axiom%s %s; a proof may now assume %s" %
+                           ("s" if len(added) > 1 else "", ", ".join(added), "them" if len(added) > 1 else "it")))
+    if role == "proof":
+        out.append(finding(SKIP, "proof", path, "proof changed; AnTT checks it"))
+    else:
+        what = "spec" if role == "spec" else "AnTT library"
+        out.append(finding(READ, "spec", path, "%s changed; contracts mean what this file says" % what, None, None,
+                           _text_diff(old, new)))
+    return out
+
+
+def _value(kwargs, key):
+    v = kwargs.get(key)
+    return v["expr"] if isinstance(v, dict) and "expr" in v else v
+
+
+def _review_build(path, base, head):
+    out = []
+    crate = posixpath.dirname(path)
+    try:
+        old = rattle.parse_build(base.text(path), path)["rules"] if path in base.files else {}
+        new_parsed = rattle.parse_build(head.text(path), path) if path in head.files else {"rules": {}, "warnings": []}
+    except Exception as e:  # a reader bug must not hide a build change
+        return [finding(READ, "unread", path, "could not read this BUILD file (%s); review it by hand" % e)]
+    new = new_parsed["rules"]
+    for w in new_parsed["warnings"]:
+        out.append(finding(READ, "unread", path, w))
+    for key in sorted(set(old) | set(new)):
+        o, n = old.get(key), new.get(key)
+        ok, nk = (o or {}).get("kwargs", {}), (n or {}).get("kwargs", {})
+        line = (n or o)["line"]
+        if n and n["func"] in ("rattle_join", "rattle_exports") and not o:
+            out.append(finding(READ, "no-verdict-rule", path, "%s: new %s; no verdict covers what it builds" % (key, n["func"]), line))
+        if o and not n:
+            out.append(finding(READ, "rule-removed", path, "%s removed" % key, line))
+            continue
+        if _value(nk, "proved") is False and _value(ok, "proved") is not False:
+            out.append(finding(RED, "proved-false", path, "%s: proved = False; its proofs and those below it are skipped" % key, line))
+        if _value(nk, "proves_on_build") is False and _value(ok, "proves_on_build") is not False:
+            out.append(finding(RED, "proves-on-build", path, "%s: proves_on_build = False; a build no longer checks its proofs" % key, line))
+        for kw, why in (("unproved", "modules left out of its theorem"), ("unproved_tests", "test modules left unproved"),
+                        ("axioms", "axioms its proofs may use")):
+            ov, nv = _value(ok, kw) or [], _value(nk, kw) or []
+            if isinstance(ov, str) or isinstance(nv, str):
+                if ov != nv:
+                    out.append(finding(READ, kw, path, "%s: %s changed (computed, read it)" % (key, kw), line, str(ov), str(nv)))
+                continue
+            grew = sorted(set(nv) - set(ov))
+            if grew:
+                out.append(finding(RED, kw, path, "%s: new %s: %s" % (key, why, ", ".join(grew)), line, None, ", ".join(grew)))
+        for kw in ("cc_deps", "rust_deps"):
+            if kw in nk and kw not in ok:
+                out.append(finding(RED, "foreign-code", path, "%s: %s added; foreign code runs and its contracts are assumed" % (key, kw), line))
+        for kw in ("logic", "processor"):
+            if _value(ok, kw) != _value(nk, kw):
+                out.append(finding(READ, kw, path, "%s: %s changed" % (key, kw), line, str(_value(ok, kw)), str(_value(nk, kw))))
+        if o and n and _value(ok, "deps") != _value(nk, "deps"):
+            out.append(finding(SKIP, "deps", path, "%s: deps changed" % key, line))
+    return out
+
+
+def _review_config(path, base, head):
+    old, new = base.text(path), head.text(path)
+    risky = sorted(set(rattle.bazelrc_risks(new)) - set(rattle.bazelrc_risks(old)))
+    if risky:
+        return [finding(RED, "build-config", path, "changes which compiler or cache a build trusts: " + "; ".join(risky))]
+    return [finding(READ, "build-config", path, "build configuration changed; proofs may run differently", None, None,
+                    _text_diff(old, new))]
+
+
+def review(base_tree, head_tree):
+    """All findings for the change from base_tree to head_tree, most serious first."""
+    base, head = Side(base_tree), Side(head_tree)
+    changed = sorted(p for p in set(base.files) | set(head.files) if base.files.get(p) != head.files.get(p))
+    # A file that a crate links to is reviewed at the link, where its crate is known.
+    linked = set(getattr(base_tree, "links", {}).values()) | set(getattr(head_tree, "links", {}).values())
+    findings = []
+    for path in changed:
+        if path in linked and _crate_dir(path, (head if path in head.files else base).files) is None:
+            continue
+        name = path.rsplit("/", 1)[-1]
+        try:
+            if name in ("BUILD.bazel", "BUILD"):
+                findings.extend(_review_build(path, base, head))
+            elif name in ("MODULE.bazel", ".bazelrc", "user.bazelrc") or name.endswith((".bazelrc", ".bzl")):
+                findings.extend(_review_config(path, base, head))
+            else:
+                side = head if path in head.files else base
+                crate = _crate_dir(path, side.files)
+                role, rel = _role(path, crate) if crate is not None else ("other", path)
+                if path.endswith(".antt"):
+                    findings.extend(_review_antt(path, role, base, head))
+                elif path.endswith((".rt", ".rs")):
+                    proved, unproved = head.coverage(crate) if crate is not None else (False, set())
+                    covered = proved and role == "code" and _module(rel) not in unproved
+                    if path.endswith(".rt"):
+                        findings.extend(_review_rt(path, base, head, covered))
+                    elif covered:
+                        findings.append(finding(SKIP, "rust-dialect", path, "Rust-dialect file changed; proved memory safe only"))
+                    else:
+                        findings.append(finding(RED, "uncovered-code", path, "Rust-dialect file changed and no proof covers it"))
+        except Exception as e:  # never let one bad file hide the rest
+            findings.append(finding(READ, "unread", path, "could not review this file (%s: %s); review it by hand" % (type(e).__name__, e)))
+    findings.sort(key=lambda f: (-LEVELS[f["level"]], f["path"], f.get("line") or 0))
+    return {"base": base_tree.label, "head": head_tree.label, "changed_files": len(changed), "findings": findings}
+
+
+def worst(result):
+    levels = [LEVELS[f["level"]] for f in result["findings"]]
+    return max(levels) if levels else 0

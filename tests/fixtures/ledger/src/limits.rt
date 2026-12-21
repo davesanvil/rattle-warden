@@ -1,0 +1,6 @@
+#[total]
+pub fn clamp(x: u64, hi: u64) -> u64
+    ensures { result ≤ hi }
+{
+    if x > hi { hi } else { x }
+}

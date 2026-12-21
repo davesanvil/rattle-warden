@@ -1,0 +1,9 @@
+rattle-warden
+Copyright 2026 rattle-warden contributors
+
+This project is independent and is not made or endorsed by Anthropic.
+
+It reviews code for Rattle (https://github.com/anthropics/rattle), Copyright 2026 Anthropic PBC,
+licensed under the Apache License 2.0. No Rattle source is included here. The review rules follow
+Rattle's own documentation (rattle/docs/REFERENCE.md, rattle/docs/THREAT_MODEL.md and rattle/bazel/rules.bzl),
+which the source comments cite by path.

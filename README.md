@@ -1,0 +1,147 @@
+# rattle-warden
+
+**Rattle proves your code meets its contract. The warden shows you whether the contract is still the one you wanted.**
+
+[Rattle](https://github.com/anthropics/rattle) is Anthropic's research-preview, Rust-like language whose
+proofs are machine-checked down to the x86 executable. Its threat model makes the review job small and exact:
+
+> To learn what a crate promises, read its contracts and `specs/`, and whatever they import from `lemmas/`.
+> You needn't read `proofs/`, since AnTT checks them. (rattle/docs/REFERENCE.md)
+
+When an agent writes the code, the one thing it can still get wrong (or game) is that promise: drop an
+`ensures`, add a `requires`, mark a module `unproved`, set `proved = False`, add an axiom, or turn a
+contract into `⊤`. The build still passes. `warden` reads two versions of a Rattle tree and sorts every
+change into three piles:
+
+| Level | Meaning | You |
+|---|---|---|
+| **RED** | A passing build would now mean less | Need a reason for each, or undo it |
+| **READ** | The promise changed | Read the before and after |
+| **SKIP** | Proofs, and code under an unchanged contract | Don't read: AnTT checks them |
+
+Pure Python 3.9+, standard library only. It doesn't need the Rattle toolchain to review, so it runs in any CI.
+
+## Example
+
+An agent couldn't prove `Vec::at`, so it emptied the postcondition, set a module aside and "tidied" a proof.
+Run on a copy of rattle's own `tests/programs/vec/vec` crate (real output, code fences trimmed):
+
+```
+$ warden diff before after
+# Warden review: before -> after
+
+2 red, 0 to read, 1 to skip, across 3 changed files.
+
+## RED: a passing build would mean less
+
+- `BUILD.bazel:6` rattle_library(vec): new modules left out of its theorem: raw
+- `src/lib.rt:69` fn <impl<T> Vec<T>>::at: `ensures` clause now says nothing
+  - before: specs.IsAt self.now index result.now
+  - after:  ⊤
+
+## SKIP: AnTT checks these when the build passes
+
+- `proofs/Laws.antt` proof changed; AnTT checks it
+```
+
+Exit status: 0 clean, 1 something to read, 2 red. `--fail-on red` lets READ through for CI.
+
+## Use
+
+```sh
+pip install git+https://github.com/davesanvil/rattle-warden   # or: PYTHONPATH=. python -m warden
+```
+
+Review a change between two commits (symlinked sources, as upstream uses, are followed):
+
+```sh
+warden diff --git . origin/main HEAD
+```
+
+List everything a first review of a crate must read (a diff from nothing):
+
+```sh
+warden surface path/to/crate
+```
+
+Label a build with what it actually proves. It reads the exit status, never stale `bazel-bin` files,
+and the rule's `proved`, `unproved`, `axioms` and `NAME.verdict.axioms`:
+
+```sh
+warden verdict --root path/to/module -- bazel build //pkg:name
+# verdict: proved | proved-with-axioms | partially-proved | unproved | no-verdict | failed
+```
+
+In GitHub Actions, on pull requests:
+
+```yaml
+- uses: actions/checkout@v4
+  with: { fetch-depth: 0 }
+- uses: davesanvil/rattle-warden@v0
+  with: { fail-on: red }
+```
+
+For coding agents, [`skills/rattle-warden/SKILL.md`](skills/rattle-warden/SKILL.md) is an
+Agent Skill (the same format as upstream's skills) with the hand-off and review loop. Use it beside upstream's `rattle` and `antt` skills.
+
+## What it checks
+
+Every rule comes from Rattle's own documents; the source cites them.
+
+| Change | Level | Why (upstream) |
+|---|---|---|
+| Public `ensures`, `panics_only_if`, `total_if`, `always`, `spec`... removed, or set to `⊤` | RED | The function promises less |
+| New public `requires`, or one set to `⊥` | RED | Callers owe more; an impossible `requires` "proves anything" |
+| `panics_only_if { ⊥ }` loosened; `#[total]` or `#[never_panics]` dropped; `#[partial]` or `#[unconfined]` added; crate `#![total]` dropped | RED | Runs forever, panics or does I/O where it couldn't |
+| Foreign (`extern "C"`/`"Rust"`) function added or changed, `#[link_name]` included | RED | "Each foreign function's contract becomes an axiom" |
+| `proved = False`, `proves_on_build = False`, new `unproved`, `unproved_tests`, `axioms`, `cc_deps`, `rust_deps` | RED | Proofs skipped or assumptions added (rules.bzl) |
+| `axiom` declared in any `.antt` | RED | A proof may assume it |
+| `.bazelrc` gains a disk or remote cache, or swaps the compiler | RED | "Do not share AnTT's or Bazel's cache" |
+| Code changed in an unproved crate or module | RED | No proof covers it |
+| Public clause changed, signature changed, new public promise, `specs/`, `lemmas/`, AnTT libraries, ghost blocks, `logic`, `processor`, build rules | READ | This is the promise; a person judges it |
+| `proofs/`, private functions, code under an unchanged contract | SKIP | Checked by AnTT when the build passes |
+
+It reads Rattle lexically (comments, strings, raw strings, nested generics, `impl`/`trait`/`mod`/`extern`
+blocks). On the upstream tree it reads 8,002 `.rt` files and 82,595 functions in about 11 seconds on 4 cores.
+Two functions in one deliberately odd raw-identifier test can't be read, and are reported, never skipped.
+
+## How it compares
+
+Every proof tool that agents drive has met this problem. The Verus guide says LLMs "sometimes cheat to
+make proofs pass" and recommends a cheat checker; VeruSAGE measured 2 to 14% of tasks cheated without one,
+and under 1.5% with one. Verus projects use `lynette` (AutoVerus) to require identical specs, plus checks
+for net-new `assume`, `admit`, `external_body` and `axiom`. Lean benchmarks check `#print axioms`.
+
+| | Verus cheat checkers | Lean `#print axioms` | **rattle-warden** |
+|---|---|---|---|
+| Finds escape hatches | `assume`, `admit`, `external_body` | axioms | `proved = False`, `unproved`, `axioms`, foreign contracts, caches, compiler swap |
+| Spec changes | rejects any | no | sorts them: weaker is RED, stronger or different is READ |
+| Tells you what *not* to read | no | no | yes: proofs, private code, code under unchanged contracts |
+| Labels the build | no | partly | six labels, from the exit status and the rule |
+
+Rattle's design makes the last two possible: proofs can't contain holes or declare axioms, so the whole
+trust surface is the contracts, specs and build rules. We found no equivalent for Rattle when we wrote this (December 2026).
+
+## Limits
+
+- Whether a *changed* clause is weaker is a semantic question; it's READ unless it becomes `⊤`/`⊥`.
+- A clause keyword it doesn't know is kept as text, so changes still show; an unreadable function is reported.
+- `verdict` reads rule settings statically. A macro that computes `proved` or `axioms` shows as an expression to read.
+- Rattle itself is a research preview, "not security audited", with known holes; a `proved` label inherits
+  its threat model (the x86/Linux model, the trusted front end, AnTT).
+
+## Building the Rattle toolchain
+
+`toolchain/rattle-toolchain.sh` bootstraps Rattle in a throwaway container, as upstream advises
+(x86-64 with AVX2, 32 GiB, 4 to 10 hours): `preflight`, `image`, `bootstrap`, then `shell`.
+
+## Tests
+
+```sh
+python -m unittest discover -s tests -t .
+RATTLE_SRC=/path/to/rattle python -m unittest discover -s tests -t .   # adds the upstream corpus and real mutations
+```
+
+## License
+
+Apache-2.0. Independent project, not made or endorsed by Anthropic. See [NOTICE](NOTICE).

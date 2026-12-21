@@ -1,0 +1,55 @@
+#![targets("x86_64-linux")]
+#![total]
+
+/* A tiny ledger, written for rattle-warden's tests. It is not meant to build;
+   it only has the shape of a Rattle crate: { braces in comments } are ignored. */
+
+ghost { from native.List use get_elem? as item_at };
+
+mod limits;
+
+/// The largest balance an account may hold.
+pub const CAP: u64 = 1_000_000;
+
+#[total]
+#[never_panics]
+pub fn deposit(balance: u64, amount: u64) -> u64
+    requires { balance + amount ≤ specs.cap }
+    ensures { result ≡ balance + amount }
+{
+    let note = "} not a brace {";
+    let _c = '{';
+    helper(balance) + amount
+}
+
+#[total]
+pub fn withdraw<'a, F: Fn(u64) -> u64 + 'a>(balance: u64, amount: u64, fee: F) -> Option<u64>
+    ensures some { (b : ℕ) → result ≡ Some b → b + amount ≡ balance }
+    ensures none { result ≡ None → balance < amount }
+    panics_only_if { ⊥ }
+{
+    if amount <= balance { Some(balance - amount) } else { None }
+}
+
+fn helper(x: u64) -> u64
+    ensures { result ≡ x }
+{
+    x
+}
+
+pub trait Account {
+    #[total]
+    fn balance(&self) -> u64
+        ensures { result ≤ specs.cap };
+}
+
+impl Account for u64 {
+    fn balance(&self) -> u64 { *self }
+}
+
+unsafe extern "C" {
+    #[total]
+    #[link_name = "audit_log"]
+    safe fn audit(code: u32) -> u32
+        ensures { result ≡ 0 };
+}

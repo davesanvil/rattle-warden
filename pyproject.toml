@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rattle-warden"
+version = "0.1.0"
+description = "Shows a reviewer exactly which part of a Rattle change needs human eyes"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+warden = "warden.cli:main"
+
+[tool.setuptools]
+packages = ["warden"]

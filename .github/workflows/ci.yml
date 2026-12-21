@@ -1,0 +1,27 @@
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.x"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Fetch upstream Rattle sources (no build; the tests only read them)
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/anthropics/rattle.git "$RUNNER_TEMP/rattle"
+          git -C "$RUNNER_TEMP/rattle" sparse-checkout set rattle
+      - name: Test
+        env:
+          RATTLE_SRC: ${{ runner.temp }}/rattle
+        run: python -m unittest discover -s tests -t . -v
+      - name: Shell
+        run: bash -n toolchain/rattle-toolchain.sh

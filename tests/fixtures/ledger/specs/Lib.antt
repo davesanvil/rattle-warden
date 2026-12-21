@@ -1,0 +1,3 @@
+from Prim.Native.Nat use ℕ
+
+abbrev pub cap : ℕ = 1000000

@@ -1,0 +1,24 @@
+name: rattle-warden
+description: Review the trust surface of a Rattle change and post it to the job summary
+inputs:
+  base:
+    description: Git ref to compare against
+    default: ${{ github.event.pull_request.base.sha || 'HEAD~1' }}
+  head:
+    description: Git ref to review
+    default: HEAD
+  fail-on:
+    description: red, read or never
+    default: red
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        BASE: ${{ inputs.base }}
+        HEAD_REF: ${{ inputs.head }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        PYTHONPATH: ${{ github.action_path }}
+      run: |
+        set -o pipefail
+        python3 -m warden diff --git . "$BASE" "$HEAD_REF" --fail-on "$FAIL_ON" | tee -a "$GITHUB_STEP_SUMMARY"
