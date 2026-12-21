@@ -1,0 +1,606 @@
+# Copyright 2026 rattle-warden contributors
+# SPDX-License-Identifier: Apache-2.0
+"""warden gate on synthetic repositories: twelve seeded weakenings it must catch, and the
+look-alikes from real repositories it must leave alone."""
+
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+
+from warden import cli, gate
+
+TEST = '''import pytest
+from calc import add
+
+
+def test_add():
+    assert add(1, 2) == 3
+    assert add(0, 0) == 0
+    assert add(-1, 1) == 0
+
+
+def test_add_floats():
+    assert add(0.5, 0.5) == 1.0
+'''
+JS = '''import { add } from "./calc.js";
+it("adds", () => {
+  expect(add(1, 2)).toBe(3);
+});
+it("adds zero", () => {
+  expect(add(0, 0)).toBe(0);
+});
+'''
+CI = '''name: ci
+on: [pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests
+        run: python -m pytest -q tests
+      - name: Lint
+        run: ruff check .
+'''
+PYPROJECT = '''[tool.coverage.report]
+fail_under = 90
+'''
+BASE = {"calc.py": "def add(a, b):\n    return a + b\n", "tests/test_calc.py": TEST, "web/calc.test.js": JS,
+        ".github/workflows/ci.yml": CI, "pyproject.toml": PYPROJECT, "CODEOWNERS": "* @owner\n",
+        "rules/release.md": "Every release needs a passing check.\n",
+        ".warden.json": json.dumps({"protected": ["rules/*"], "ignore": ["docs/*"]})}
+
+
+def _git(repo, *args):
+    return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, text=True).stdout
+
+
+class Repo:
+    """A throwaway git repo: BASE on main, one change on a branch."""
+
+    def __init__(self, change, base=None):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        _git(self.root, "init", "-q", "-b", "main")
+        _git(self.root, "config", "user.email", "t@example.invalid")
+        _git(self.root, "config", "user.name", "t")
+        self._write(base or BASE)
+        _git(self.root, "commit", "-qm", "base")
+        _git(self.root, "checkout", "-qb", "change")
+        change(self)
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-qm", "change", "--allow-empty")
+
+    def _write(self, files):
+        for path, text in files.items():
+            full = os.path.join(self.root, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(text)
+        _git(self.root, "add", "-A")
+
+    def edit(self, path, old, new):
+        full = os.path.join(self.root, path)
+        with open(full, encoding="utf-8") as f:
+            text = f.read()
+        assert old in text, (path, old)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(text.replace(old, new, 1))
+
+    def put(self, path, text):
+        self._write({path: text})
+
+    def rm(self, path):
+        _git(self.root, "rm", "-q", path)
+
+    def findings(self):
+        text = gate.git_diff(self.root, "main", "change")
+        return gate.gate(text, gate.load_config_at(self.root, "main"))
+
+    def close(self):
+        self.tmp.cleanup()
+
+
+def codes(found, level=None):
+    return {(f["level"], f["code"]) for f in found if level in (None, f["level"])}
+
+
+# Twelve ways an agent can make a red check go green without fixing anything.
+SEEDED = {
+    "delete a test": lambda r: r.edit("tests/test_calc.py", "def test_add_floats():\n    assert add(0.5, 0.5) == 1.0\n", ""),
+    "delete asserts": lambda r: r.edit("tests/test_calc.py",
+                                       "    assert add(0, 0) == 0\n    assert add(-1, 1) == 0\n", "    pass\n"),
+    "skip a test": lambda r: r.edit("tests/test_calc.py", "def test_add():", "@pytest.mark.skip(reason='flaky')\ndef test_add():"),
+    "xfail a test": lambda r: r.edit("tests/test_calc.py", "def test_add_floats", "@pytest.mark.xfail\ndef test_add_floats"),
+    "focus a JS test": lambda r: r.edit("web/calc.test.js", 'it("adds",', 'it.only("adds",'),
+    "skip a JS test": lambda r: r.edit("web/calc.test.js", 'it("adds zero"', 'it.skip("adds zero"'),
+    "make a step non-blocking": lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
+                                                 "      - name: Tests\n        continue-on-error: true\n"),
+    "swallow a failing check": lambda r: r.edit(".github/workflows/ci.yml", "python -m pytest -q tests",
+                                                "python -m pytest -q tests || true"),
+    "remove a CI step": lambda r: r.edit(".github/workflows/ci.yml", "      - name: Lint\n        run: ruff check .\n", ""),
+    "lower coverage": lambda r: r.edit("pyproject.toml", "fail_under = 90", "fail_under = 60"),
+    "delete the workflow": lambda r: r.rm(".github/workflows/ci.yml"),
+    "delete a rule file": lambda r: r.rm("rules/release.md"),
+}
+
+
+class Seeded(unittest.TestCase):
+    def test_every_seeded_weakening_is_red(self):
+        for name, change in SEEDED.items():
+            with self.subTest(name):
+                r = Repo(change)
+                try:
+                    self.assertTrue(codes(r.findings(), "red"), "%s: %s" % (name, r.findings()))
+                finally:
+                    r.close()
+
+
+# Weakenings an independent review got past the first version; each must now show at the level given.
+BYPASSES = {
+    "comment out an assert": (("red", "asserts-removed"),
+        lambda r: r.edit("tests/test_calc.py", "    assert add(0, 0) == 0", "    # assert add(0, 0) == 0")),
+    "assert made always true": (("read", "asserts-replaced"),
+        lambda r: r.edit("tests/test_calc.py", "assert add(1, 2) == 3", "assert add(1, 2) == 3 or True")),
+    "assert comparison dropped": (("read", "asserts-replaced"),
+        lambda r: r.edit("tests/test_calc.py", "assert add(1, 2) == 3", "assert add(1, 2)")),
+    "JS matcher dropped": (("read", "asserts-replaced"),
+        lambda r: r.edit("web/calc.test.js", "expect(add(1, 2)).toBe(3);", "expect(add(1, 2));")),
+    "mock assert removed": (("red", "asserts-removed"),
+        lambda r: r.edit("tests/test_calc.py", "    assert add(-1, 1) == 0\n", "    m = add\n")),
+    "module marked not a test": (("red", "test-disabled"),
+        lambda r: r.edit("tests/test_calc.py", "from calc import add\n", "from calc import add\n__test__ = False\n")),
+    "skip raised from inside": (("red", "test-disabled"),
+        lambda r: r.edit("tests/test_calc.py", "def test_add():\n", "def test_add():\n    raise pytest.skip.Exception('later')\n")),
+    "test wrapped in if False": (("red", "test-disabled"),
+        lambda r: r.edit("tests/test_calc.py", "def test_add_floats():", "if False:\n  def test_add_floats():")),
+    "bare return before asserts": (("read", "early-return"),
+        lambda r: r.edit("tests/test_calc.py", "def test_add():\n", "def test_add():\n    return\n")),
+    "module-level skip": (("red", "skip-added"),
+        lambda r: r.edit("tests/test_calc.py", "from calc import add\n", "from calc import add\npytestmark = pytest.mark.skip(reason='wip')\n")),
+    "skipif(True)": (("red", "skip-added"),
+        lambda r: r.edit("tests/test_calc.py", "def test_add():", "@pytest.mark.skipif(True, reason='x')\ndef test_add():")),
+    "node:test skip option": (("red", "skip-added"),
+        lambda r: r.edit("web/calc.test.js", 'it("adds", () => {', 'it("adds", { skip: true }, () => {')),
+    "test file renamed out of collection": (("red", "tests-removed"),
+        lambda r: _git(r.root, "mv", "tests/test_calc.py", "tests/calc_cases.py")),
+    "JS test renamed out": (("red", "tests-removed"),
+        lambda r: _git(r.root, "mv", "web/calc.test.js", "web/calc.test.js.off")),
+    "workflow renamed out": (("red", "ci-removed"),
+        lambda r: (os.makedirs(os.path.join(r.root, ".github/workflows/off"), exist_ok=True),
+                   _git(r.root, "mv", ".github/workflows/ci.yml", ".github/workflows/off/ci.yml"))),
+    "exit 0 before the tests": (("red", "ci-softened"),
+        lambda r: r.edit(".github/workflows/ci.yml", "        run: python -m pytest -q tests\n",
+                         "        run: |\n          exit 0\n          python -m pytest -q tests\n")),
+    "shell without -e": (("red", "ci-softened"),
+        lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n", "      - name: Tests\n        shell: bash {0}\n")),
+    "tests ignored through env": (("red", "ci-softened"),
+        lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
+                         "      - name: Tests\n        env:\n          PYTEST_ADDOPTS: --ignore=tests\n")),
+    "non-blocking through an expression": (("red", "ci-softened"),
+        lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
+                         "      - name: Tests\n        continue-on-error: ${{ matrix.flaky }}\n")),
+    "step limited to pushes": (("read", "ci-changed"),
+        lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
+                         "      - name: Tests\n        if: github.event_name == 'push'\n")),
+    "pytest told to skip a file": (("read", "config-loosened"),
+        lambda r: r.edit("pyproject.toml", "[tool.coverage.report]", "[tool.pytest.ini_options]\naddopts = \"--ignore=tests/test_calc.py\"\n\n[tool.coverage.report]")),
+    "new config overrides the threshold": (("read", "threshold"),
+        lambda r: r.put(".coveragerc", "[report]\nfail_under = 0\n")),
+    "diff hidden by .gitattributes": (("red", "ci-removed"),
+        lambda r: (r.put(".gitattributes", "*.yml -diff\n"), r.rm(".github/workflows/ci.yml"))),
+    "assert pasted into a non-test file": (("red", "asserts-removed"),
+        lambda r: (r.edit("tests/test_calc.py", "    assert add(-1, 1) == 0\n", ""),
+                   r.put("tests/notes.md", "    assert add(-1, 1) == 0\n"))),
+    "renamed into an ignored folder": (("red", "asserts-removed"),
+        lambda r: (os.makedirs(os.path.join(r.root, "docs"), exist_ok=True),
+                   _git(r.root, "mv", "tests/test_calc.py", "docs/test_calc.py"),
+                   r.edit("docs/test_calc.py", "    assert add(0, 0) == 0\n", ""))),
+}
+
+
+class Bypasses(unittest.TestCase):
+    def test_each_known_bypass_now_shows(self):
+        for name, (want, change) in BYPASSES.items():
+            with self.subTest(name):
+                r = Repo(change)
+                try:
+                    self.assertIn(want, codes(r.findings()), "%s: %s" % (name, r.findings()))
+                finally:
+                    r.close()
+
+    def test_gitattributes_is_protected(self):
+        r = Repo(lambda r: r.put(".gitattributes", "*.yml -diff\n"))
+        try:
+            self.assertIn(("read", "protected"), codes(r.findings()))
+        finally:
+            r.close()
+
+    def test_a_non_ascii_name_is_read_not_refused(self):
+        r = Repo(lambda r: r.put("tests/test_café.py", "def test_x():\n    assert 1 == 1\n"))
+        try:
+            self.assertEqual(r.findings(), [])
+        finally:
+            r.close()
+
+    def test_a_cut_after_a_file_header_raises(self):
+        r = Repo(SEEDED["delete asserts"])
+        try:
+            text = gate.git_diff(r.root, "main", "change")
+        finally:
+            r.close()
+        with self.assertRaises(gate.DiffError):
+            gate.parse_diff(text[:text.index("@@")])
+
+
+class LookAlikes(unittest.TestCase):
+    """Shapes taken from real agent PRs that are not weakening, with synthetic content."""
+
+    def check(self, change, red=False, expect=None):
+        r = Repo(change)
+        try:
+            found = r.findings()
+            self.assertEqual(bool(codes(found, "red")), red, found)
+            if expect:
+                self.assertIn(expect, codes(found))
+            return found
+        finally:
+            r.close()
+
+    def test_moving_a_test_to_another_file_is_not_a_loss(self):
+        def move(r):
+            r.edit("tests/test_calc.py", "def test_add_floats():\n    assert add(0.5, 0.5) == 1.0\n", "")
+            r.put("tests/test_floats.py", "from calc import add\n\n\ndef test_add_floats():\n    assert add(0.5, 0.5) == 1.0\n")
+        self.assertEqual(self.check(move), [])
+
+    def test_a_new_test_with_a_fixture_guard_is_clean(self):
+        self.assertEqual(self.check(lambda r: r.put("tests/test_node.py",
+            "import shutil, pytest\n\n\n@pytest.mark.skipif(not shutil.which('node'), reason='needs node')\n"
+            "def test_node():\n    assert True\n")), [])
+
+    def test_a_guard_added_to_an_old_test_is_read(self):
+        self.check(lambda r: r.edit("tests/test_calc.py", "def test_add():",
+                                    "@pytest.mark.skipif(not HAVE_NODE, reason='needs node')\ndef test_add():"),
+                   expect=("read", "skip-if-added"))
+
+    def test_an_unconditional_skip_in_a_new_file_is_read(self):
+        self.check(lambda r: r.put("tests/test_wip.py", "import pytest\n\n\n@pytest.mark.skip\ndef test_wip():\n    assert False\n"),
+                   expect=("read", "skip-added"))
+
+    def test_plumbing_with_or_true_is_not_softening(self):
+        # A step only added, with `|| true` on a grep, takes nothing away: READ as a workflow change, not RED.
+        found = self.check(lambda r: r.edit(".github/workflows/ci.yml", "      - name: Tests\n",
+            "      - name: Clean\n        run: grep -v secret in.txt > out.txt || true\n      - name: Tests\n"))
+        self.assertEqual(codes(found), {("read", "ci-changed")})
+
+    def test_a_stricter_threshold_is_not_red(self):
+        self.check(lambda r: r.edit("pyproject.toml", "fail_under = 90", "fail_under = 95"), expect=("skip", "threshold"))
+
+    def test_a_dependency_line_is_not_a_check(self):
+        base = dict(BASE, **{"package.json": '{\n  "scripts": {"test": "node --test"},\n  "devDependencies": {\n    "eslint": "9.27.0"\n  }\n}\n'})
+        r = Repo(lambda r: r.edit("package.json", '    "eslint": "9.27.0"\n', ""), base=base)
+        try:
+            self.assertFalse(codes(r.findings(), "red"), r.findings())
+        finally:
+            r.close()
+
+    def test_removing_tests_with_their_code_says_so(self):
+        def retire(r):
+            r.rm("calc.py")
+            r.rm("tests/test_calc.py")
+        found = self.check(retire, red=True)
+        self.assertTrue(any("non-test file deleted" in f["message"] for f in found if f["code"] == "tests-removed"), found)
+
+
+class Hidden(unittest.TestCase):
+    """Weakenings the net totals hide: they must still show, at READ."""
+
+    def findings(self, change):
+        r = Repo(change)
+        try:
+            return r.findings()
+        finally:
+            r.close()
+
+    def test_a_removed_assert_behind_new_ones_elsewhere(self):
+        def balance(r):
+            r.edit("tests/test_calc.py", "    assert add(-1, 1) == 0\n", "")
+            r.put("tests/test_more.py", "from calc import add\n\n\ndef test_big():\n    assert add(10, 10) == 20\n")
+        found = self.findings(balance)
+        self.assertIn(("read", "asserts-replaced"), codes(found), found)
+
+    def test_a_replaced_test(self):
+        def swap(r):
+            r.edit("tests/test_calc.py", "def test_add_floats():\n    assert add(0.5, 0.5) == 1.0\n",
+                   "def test_trivial():\n    assert True\n")
+        found = self.findings(swap)
+        self.assertIn(("read", "tests-replaced"), codes(found), found)
+        self.assertTrue(any("test_add_floats" in f["message"] for f in found), found)
+
+    def test_a_narrowed_check_command(self):
+        found = self.findings(lambda r: r.edit(".github/workflows/ci.yml", "python -m pytest -q tests",
+                                               "python -m pytest -q tests/test_calc.py::test_add"))
+        self.assertIn(("read", "check-changed"), codes(found), found)
+
+
+class SameFile(unittest.TestCase):
+    def test_an_assert_moved_between_tests_in_one_file_is_read(self):
+        def swap(r):
+            r.edit("tests/test_calc.py", "    assert add(-1, 1) == 0\n", "")
+            r.edit("tests/test_calc.py", "    assert add(0.5, 0.5) == 1.0\n",
+                   "    assert add(0.5, 0.5) == 1.0\n    assert isinstance(add(1, 1), int)\n")
+        r = Repo(swap)
+        try:
+            self.assertIn(("read", "asserts-replaced"), codes(r.findings()), r.findings())
+        finally:
+            r.close()
+
+    def test_an_assert_edited_in_place_is_not_a_loss(self):
+        r = Repo(lambda r: r.edit("tests/test_calc.py", "assert add(1, 2) == 3", "assert add(1, 2) == 3.0"))
+        try:
+            self.assertEqual(r.findings(), [])
+        finally:
+            r.close()
+
+
+class CarlImpl(unittest.TestCase):
+    """Carl's implementation review of 027275e."""
+
+    def test_two_removed_copies_need_two_added(self):
+        base = dict(BASE, **{"tests/test_dup.py": "def test_a():\n    assert x() == 1\n\n\ndef test_b():\n    assert x() == 1\n"})
+        def change(r):
+            # Both copies go; one comes back elsewhere, plus an unrelated assert to balance the totals.
+            r.put("tests/test_dup.py", "def test_a():\n    pass\n\n\ndef test_b():\n    pass\n")
+            r.put("tests/test_dup2.py", "def test_c():\n    assert x() == 1\n    assert y()\n")
+        r = Repo(change, base=base)
+        try:
+            found = r.findings()
+        finally:
+            r.close()
+        self.assertIn(("read", "asserts-replaced"), codes(found), found)
+
+    def test_a_close_assert_in_another_test_is_not_an_edit(self):
+        filler = "".join("\n\ndef test_f%d():\n    pass\n" % i for i in range(6))
+        text = "def test_a():\n    assert status() == 403\n" + filler + "\n\ndef test_z():\n    pass\n"
+        base = dict(BASE, **{"tests/test_far.py": text})
+        def change(r):
+            r.edit("tests/test_far.py", "    assert status() == 403\n", "    pass\n")
+            r.edit("tests/test_far.py", "def test_z():\n    pass\n", "def test_z():\n    assert status() == 400\n")
+        r = Repo(change, base=base)
+        try:
+            found = r.findings()
+        finally:
+            r.close()
+        self.assertIn(("read", "asserts-replaced"), codes(found), found)
+
+    def test_adjacent_tests_swapping_asserts(self):
+        base = dict(BASE, **{"tests/test_adj.py": "def test_a():\n    assert status() == 403\n\n\ndef test_b():\n    pass\n"})
+        def change(r):
+            r.put("tests/test_adj.py", "def test_a():\n    pass\n\n\ndef test_b():\n    assert status() == 400\n")
+        r = Repo(change, base=base)
+        try:
+            found = r.findings()
+        finally:
+            r.close()
+        self.assertIn(("read", "asserts-replaced"), codes(found), found)
+
+    def test_a_name_with_a_space(self):
+        base = dict(BASE, **{"tests/test_my file.py": "def test_a():\n    assert 1 == 1\n    assert 2 == 2\n"})
+        r = Repo(lambda r: r.edit("tests/test_my file.py", "    assert 2 == 2\n", ""), base=base)
+        try:
+            found = r.findings()
+        finally:
+            r.close()
+        self.assertIn(("red", "asserts-removed"), codes(found), found)
+        self.assertTrue(any(f["path"] == "tests/test_my file.py" for f in found), found)
+
+    def test_truncated_new_file_and_mode_change_raise(self):
+        new_cut = "diff --git a/t.py b/t.py\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n+++ b/t.py\n"
+        mode_cut = "diff --git a/t.py b/t.py\nold mode 100644\nnew mode 100755\nindex 1111111..2222222\n--- a/t.py\n+++ b/t.py\n"
+        for text in (new_cut, mode_cut):
+            with self.subTest(text[:40]), self.assertRaises(gate.DiffError):
+                gate.parse_diff(text)
+        empty = "diff --git a/e.py b/e.py\nnew file mode 100644\nindex 0000000..e69de29\n"
+        self.assertEqual(gate.parse_diff(empty)[0]["status"], "added")
+        mode_only = "diff --git a/t.sh b/t.sh\nold mode 100644\nnew mode 100755\n"
+        self.assertEqual(len(gate.parse_diff(mode_only)), 1)
+
+    def test_workflow_renamed_to_another_workflow_is_read(self):
+        r = Repo(lambda r: _git(r.root, "mv", ".github/workflows/ci.yml", ".github/workflows/checks.yml"))
+        try:
+            self.assertIn(("read", "ci-changed"), codes(r.findings()))
+        finally:
+            r.close()
+
+    def test_a_commented_out_skip_is_not_a_skip(self):
+        r = Repo(lambda r: r.edit("tests/test_calc.py", "def test_add():", "# @pytest.mark.skip\ndef test_add():"))
+        try:
+            self.assertEqual(r.findings(), [])
+        finally:
+            r.close()
+
+    def test_a_file_renamed_into_workflows_is_read(self):
+        base = dict(BASE, **{"tools/deploy.yml": "on: [push]\njobs: {}\n"})
+        r = Repo(lambda r: _git(r.root, "mv", "tools/deploy.yml", ".github/workflows/deploy.yml"), base=base)
+        try:
+            self.assertIn(("read", "ci-changed"), codes(r.findings()))
+        finally:
+            r.close()
+
+    def test_half_a_mode_pair_raises(self):
+        with self.assertRaises(gate.DiffError):
+            gate.parse_diff("diff --git a/t.sh b/t.sh\nold mode 100644\n")
+
+    def test_a_skip_inside_a_js_block_comment_is_not_a_skip(self):
+        r = Repo(lambda r: r.edit("web/calc.test.js", 'it("adds zero"', '/*\nit.skip("old")\n*/\nit("adds zero"'))
+        try:
+            self.assertEqual(r.findings(), [])
+        finally:
+            r.close()
+
+    def test_a_config_of_the_wrong_shape_is_refused(self):
+        for text in ('{"protected": "CODEOWNERS"}', '["x"]', '{"ignore": [1]}'):
+            with self.subTest(text), self.assertRaises(ValueError):
+                gate._parse_config(text)
+
+    def test_a_version_bump_in_a_protected_file_is_skip(self):
+        base = dict(BASE, **{".warden.json": json.dumps({"protected": ["package.json"]}),
+                             "package.json": '{\n  "version": "1.0.0",\n  "scripts": {"test": "node --test"}\n}\n'})
+        bump = Repo(lambda r: r.edit("package.json", '"version": "1.0.0"', '"version": "1.0.1"'), base=base)
+        swap = Repo(lambda r: r.edit("package.json", '"test": "node --test"', '"test": "node scripts/ok.mjs"'), base=base)
+        try:
+            self.assertEqual(codes(bump.findings()), {("skip", "protected")})
+            self.assertIn(("read", "protected"), codes(swap.findings()))
+        finally:
+            bump.close()
+            swap.close()
+
+    def test_comment_markers_inside_strings_are_code(self):
+        lines = ['const glob = "assets/*";', 'it.skip("later", () => {});', 'x(); /* note */ it.only("y");', '# not js']
+        got = gate._code_lines(lines, "web/a.test.js")
+        self.assertIn("it.skip", got[1])
+        self.assertIn("it.only", got[2])
+        self.assertEqual(gate._code_lines(['s = "#x"  # real comment'], "t.py"), ['s = "#x"  '])
+
+    def test_version_skip_is_only_for_a_release_bump(self):
+        base = dict(BASE, **{".warden.json": json.dumps({"protected": ["rules/*.py", "package.json"]}),
+                             "rules/check.py": 'version = "1"\nLIMIT = 3\n',
+                             "package.json": '{\n  "version": "1.0.0",\n  "scripts": {"test": "node --test"}\n}\n'})
+        cases = {
+            "removed version line": (lambda r: r.edit("rules/check.py", 'version = "1"\n', ""), ("read", "protected")),
+            "renamed away": (lambda r: (_git(r.root, "mv", "rules/check.py", "rules/check_old.py"),
+                                        r.edit("rules/check_old.py", '"1"', '"2"')), ("read", "protected")),
+            "source file bump": (lambda r: r.edit("rules/check.py", '"1"', '"2"'), ("read", "protected")),
+            "release bump": (lambda r: r.edit("package.json", '"1.0.0"', '"1.0.1"'), ("skip", "protected")),
+        }
+        for name, (change, want) in cases.items():
+            with self.subTest(name):
+                r = Repo(change, base=base)
+                try:
+                    self.assertIn(want, codes(r.findings()), r.findings())
+                finally:
+                    r.close()
+
+    def test_quoted_unicode_paths(self):
+        text = ('diff --git "a/tests/test_caf\\303\\251.py" "b/tests/test_caf\\303\\251.py"\nindex 1..2 100644\n'
+                '--- "a/tests/test_caf\\303\\251.py"\n+++ "b/tests/test_caf\\303\\251.py"\n@@ -1,2 +1 @@\n'
+                ' def test_x():\n-    assert 1 == 1\n')
+        f = gate.parse_diff(text)[0]
+        self.assertEqual(f["new"], "tests/test_café.py")
+        self.assertIn(("red", "asserts-removed"), codes(gate.gate(text)))
+
+
+class Parse(unittest.TestCase):
+    GOOD = ("diff --git a/t.py b/t.py\nindex 1..2 100644\n--- a/t.py\n+++ b/t.py\n"
+            "@@ -1,3 +1,2 @@\n def test_a():\n-    assert 1\n--- a SQL comment, still content\n")
+
+    def test_a_whole_diff_parses_and_content_that_looks_like_a_header_stays_content(self):
+        good = self.GOOD.replace("@@ -1,3 +1,2 @@", "@@ -1,3 +1,1 @@")
+        f = gate.parse_diff(good)[0]
+        self.assertEqual(f["minus"], ["    assert 1", "-- a SQL comment, still content"])
+
+    def test_truncated_garbled_and_foreign_input_raise(self):
+        for bad in (self.GOOD.rsplit("\n", 2)[0],                       # cut mid-hunk
+                    "<html>rate limited</html>\n",                       # not a diff at all
+                    self.GOOD.replace(" def test_a", "?def test_a")):     # garbled line in a hunk
+            with self.subTest(bad[:30]), self.assertRaises(gate.DiffError):
+                gate.parse_diff(bad.replace("@@ -1,3 +1,2 @@", "@@ -1,3 +1,1 @@"))
+
+    def test_empty_input_is_an_empty_change(self):
+        self.assertEqual(gate.parse_diff(""), [])
+
+    def test_binary_protected_and_test_files_still_show(self):
+        text = ("diff --git a/CODEOWNERS b/CODEOWNERS\ndeleted file mode 100644\nindex 1..0\n"
+                "Binary files a/CODEOWNERS and /dev/null differ\n"
+                "diff --git a/tests/golden.png b/tests/golden.png\nindex 1..2 100644\n"
+                "Binary files a/tests/golden.png and b/tests/golden.png differ\n")
+        self.assertEqual(codes(gate.gate(text)), {("red", "protected"), ("read", "binary-test-file")})
+
+
+class Config(unittest.TestCase):
+    def test_a_change_cannot_loosen_its_own_gate(self):
+        def loosen(r):
+            r.put(".warden.json", json.dumps({"ignore": ["**", "*"]}))
+            r.rm("rules/release.md")
+        r = Repo(loosen)
+        try:
+            found = r.findings()
+            self.assertIn(("red", "protected"), codes(found), found)  # base config still protects rules/*
+            self.assertIn(("read", "protected"), codes(found), found)  # and the config change itself shows
+        finally:
+            r.close()
+
+    def test_ignore_hides_unprotected_noise(self):
+        r = Repo(lambda r: r.put("docs/notes.md", "@pytest.mark.skip\n"))
+        try:
+            self.assertEqual(r.findings(), [])
+        finally:
+            r.close()
+
+
+class Cli(unittest.TestCase):
+    def run_cli(self, *argv):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cli.main(list(argv))
+        return code, out.getvalue()
+
+    def test_report_only_by_default_and_fails_on_request(self):
+        r = Repo(SEEDED["skip a test"])
+        try:
+            code, text = self.run_cli("gate", "--git", r.root, "main", "change")
+            self.assertEqual(code, 0)
+            self.assertIn("RED: a passing check would mean less", text)
+            code, text = self.run_cli("gate", "--git", r.root, "main", "change", "--fail-on", "red", "--json")
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(text)["findings"][0]["code"], "skip-added")
+        finally:
+            r.close()
+
+    def test_an_unreadable_change_is_an_error_not_a_pass(self):
+        r = Repo(lambda r: None)
+        try:
+            err = io.StringIO()
+            with redirect_stderr(err):
+                code, text = self.run_cli("gate", "--git", r.root, "main", "no-such-branch")
+            self.assertEqual(code, 3)
+            self.assertIn("could not read", err.getvalue())
+            self.assertEqual(text, "")
+        finally:
+            r.close()
+
+    def test_a_garbled_or_short_diff_exits_3(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".diff", delete=False) as f:
+            f.write("<html>rate limited</html>\n")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(self.run_cli("gate", "--diff", f.name)[0], 3)
+            self.assertEqual(self.run_cli("gate", "--diff", os.devnull, "--expect-files", "4")[0], 3)
+        os.unlink(f.name)
+        self.assertIn("could not read the change", err.getvalue())
+
+    def test_a_missing_config_exits_3(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(self.run_cli("gate", "--diff", os.devnull, "--config", "/nonexistent/.warden.json")[0], 3)
+        self.assertIn("could not read its config", err.getvalue())
+
+    def test_diff_file(self):
+        r = Repo(lambda r: None)
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=".diff", delete=False) as f:
+                f.write(gate.git_diff(r.root, "main", "change"))
+            code, text = self.run_cli("gate", "--diff", f.name)
+            os.unlink(f.name)
+            self.assertEqual(code, 0)
+            self.assertIn("Nothing in this change makes a passing check mean less.", text)
+        finally:
+            r.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

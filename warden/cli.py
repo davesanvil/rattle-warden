@@ -4,16 +4,20 @@
 
 import argparse
 import json
+import re
+import subprocess
 import sys
 
-from . import __version__, review, source, verdict
+from . import __version__, gate, review, source, verdict
 
 TITLES = {"red": "RED: a passing build would mean less", "read": "READ: the promise changed",
           "skip": "SKIP: AnTT checks these when the build passes"}
+GATE_TITLES = {"red": "RED: a passing check would mean less", "read": "READ: what gets checked changed",
+               "skip": "SKIP: a check got stricter"}
 
 
-def _markdown(result, limit_skip=8):
-    lines = ["# Warden review: %s -> %s" % (result["base"], result["head"]), ""]
+def _markdown(result, limit_skip=8, titles=TITLES):
+    lines = ["# Warden %s: %s -> %s" % (result.get("kind", "review"), result["base"], result["head"]), ""]
     counts = {lvl: [f for f in result["findings"] if f["level"] == lvl] for lvl in ("red", "read", "skip")}
     lines.append("%d red, %d to read, %d to skip, across %d changed files." % (
         len(counts["red"]), len(counts["read"]), len(counts["skip"]), result["changed_files"]))
@@ -21,18 +25,21 @@ def _markdown(result, limit_skip=8):
         items = counts[lvl]
         if not items:
             continue
-        lines += ["", "## " + TITLES[lvl], ""]
+        lines += ["", "## " + titles[lvl], ""]
         shown = items if lvl != "skip" else items[:limit_skip]
         for f in shown:
-            at = "%s:%s" % (f["path"], f["line"]) if f.get("line") else f["path"]
-            lines.append("- `%s` %s" % (at, f["message"]))
+            # Paths come from the change itself; no backtick may close the code span early.
+            at = ("%s:%s" % (f["path"], f["line"]) if f.get("line") else f["path"]).replace("`", "'")
+            # Messages can quote the change; keep them on one line and out of Markdown's way.
+            msg = re.sub(r"[`\r\n]", "'", f["message"])
+            lines.append("- `%s` %s" % (at, msg if len(msg) <= 300 else msg[:297] + "..."))
             for tag in ("before", "after"):
                 if f.get(tag):
                     lines += ["  - %s:" % tag, "", "    ```", *("    " + l for l in f[tag].splitlines()), "    ```"]
         if len(items) > len(shown):
             lines.append("- ... and %d more" % (len(items) - len(shown)))
     if not result["findings"]:
-        lines += ["", "No change to anything a reviewer has to trust."]
+        lines += ["", result.get("clean", "No change to anything a reviewer has to trust.")]
     return "\n".join(lines) + "\n"
 
 
@@ -63,6 +70,17 @@ def main(argv=None):
     s.add_argument("tree")
     s.add_argument("--json", action="store_true")
 
+    g = sub.add_parser("gate", help="flag a change in any repository that weakens its tests, skips, CI or rule files")
+    g.add_argument("--diff", metavar="FILE", help="read a unified diff from FILE, or - for stdin")
+    g.add_argument("--git", nargs=3, metavar=("REPO", "BASE", "HEAD"), help="diff HEAD against where it left BASE")
+    g.add_argument("--config", metavar="FILE", help=".warden.json with protected and ignore globs "
+                                                   "(default: the .warden.json in BASE with --git)")
+    g.add_argument("--expect-files", type=int, metavar="N",
+                   help="exit 3 unless the diff covers exactly N files (a PR's changed_files), to catch a truncated download")
+    g.add_argument("--json", action="store_true")
+    g.add_argument("--fail-on", choices=("red", "read", "never"), default="never",
+                   help="lowest level that gives a non-zero exit (default: never, report only)")
+
     v = sub.add_parser("verdict", help="run one bazel build and label it: proved, proved-with-axioms, "
                                        "library-checked, partially-proved, unproved, no-verdict or failed")
     v.add_argument("--root", default=".", help="the Bazel module's root (default: .)")
@@ -84,6 +102,43 @@ def main(argv=None):
         worst = review.worst(result)
         threshold = {"red": 2, "read": 1, "never": 99}[a.fail_on]
         return worst if worst >= threshold else 0
+
+    if a.cmd == "gate":
+        if bool(a.diff) == bool(a.git):
+            p.error("gate needs exactly one of --diff FILE or --git REPO BASE HEAD")
+        if a.git:
+            repo, base, head = a.git
+            try:
+                text = gate.git_diff(repo, base, head)
+            except (OSError, subprocess.CalledProcessError) as e:
+                # Say so plainly; a gate that can't read the change has not passed it.
+                sys.stderr.write("warden gate could not read %s...%s in %s: %s\n" % (base, head, repo, e))
+                return 3
+        else:
+            base, head = "diff", a.diff
+            text = sys.stdin.read() if a.diff == "-" else open(a.diff, encoding="utf-8", errors="replace").read()
+            repo = None
+        try:
+            # A config that can't be read is an error: running without the protected paths would pass too much.
+            config = gate.load_file(a.config) if a.config else gate.load_config_at(repo, base) if repo else None
+        except (OSError, ValueError) as e:
+            sys.stderr.write("warden gate could not read its config: %s\n" % e)
+            return 3
+        try:
+            parsed = gate.parse_diff(text)
+            if a.expect_files is not None and len(parsed) != a.expect_files:
+                raise gate.DiffError("%d files in the diff, %d expected" % (len(parsed), a.expect_files))
+            found = gate.gate(text, config)
+        except gate.DiffError as e:
+            # A diff that can't be read whole has not passed: say so, never report it clean.
+            sys.stderr.write("warden gate could not read the change: %s\n" % e)
+            return 3
+        result = {"kind": "gate", "base": base, "head": head, "changed_files": len(parsed),
+                  "findings": found, "clean": "Nothing in this change makes a passing check mean less."}
+        sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n" if a.json
+                         else _markdown(result, titles=GATE_TITLES))
+        worst = review.worst(result)
+        return worst if worst >= {"red": 2, "read": 1, "never": 99}[a.fail_on] else 0
 
     command = a.command[1:] if a.command[:1] == ["--"] else a.command
     if not command:
