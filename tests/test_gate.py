@@ -791,6 +791,10 @@ class OutsideWorkflows(unittest.TestCase):
         found = self.found(lambda r: r.edit(".github/workflows/t.yml", "echo running pytest", "echo running tests"),
                            **{".github/workflows/t.yml": flow})
         self.assertNotIn(("red", "ci-check-removed"), codes(found), found)
+        # A separator inside the quotes doesn't start a second command.
+        quoted = "#!/bin/sh\necho \"Setup complete; running pytest\"\npython -m pytest -q\n"
+        found = self.found(lambda r: r.edit("scripts/t.sh", "running pytest", "running unit tests"), **{"scripts/t.sh": quoted})
+        self.assertEqual(found, [], found)
         # The real call still counts when it goes.
         found = self.found(lambda r: r.edit("scripts/test.sh", "python -m pytest -q tests\n", ""), **{"scripts/test.sh": script})
         self.assertIn(("red", "ci-check-removed"), codes(found), found)

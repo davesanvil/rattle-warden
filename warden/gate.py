@@ -434,9 +434,40 @@ def _count(lines, pattern):
 SAYS = re.compile(r"^\s*(-\s*)?(run:\s*[|>]?\s*)?(echo|printf|print)\b")
 
 
+SCRIPT_VALUE = re.compile(r"""^\s*(?:-\s*)?(?:["']?[\w.:-]+["']?\s*:\s*)?(["'])((?:\\.|(?!\1).)*)\1\s*,?\s*$""")
+
+
+def _commands(line):
+    """Split a shell line on && || ; | outside quotes, so `echo "a; pytest"` stays one command."""
+    # A JSON or YAML value wraps the whole command in quotes (`"test": "pytest && ruff check ."`): unwrap it first.
+    m = SCRIPT_VALUE.match(line)
+    if m:
+        line = m.group(2).replace('\\"', '"') if m.group(1) == '"' else m.group(2)
+    parts, cur, quote, i = [], "", None, 0
+    while i < len(line):
+        c = line[i]
+        if quote:
+            quote = None if c == quote else quote
+        elif c in "'\"":
+            quote = c
+        elif c in ";|&":
+            # `&` alone backgrounds a command; only `&&` joins two.
+            if c == "&" and line[i:i + 2] != "&&":
+                cur += c
+                i += 1
+                continue
+            parts.append(cur)
+            cur = ""
+            i += 2 if line[i:i + 2] in ("&&", "||") else 1
+            continue
+        cur += c
+        i += 1
+    return parts + [cur]
+
+
 def _checks(lines):
     """Check commands, counted per shell command: `pytest && ruff check .` is two, `pip install pytest ruff` one."""
-    return sum(1 for l in lines for part in re.split(r"&&|\|\||;|\|", l) if CHECK_CMD.search(part) and not SAYS.match(part))
+    return sum(1 for l in lines for part in _commands(l) if CHECK_CMD.search(part) and not SAYS.match(part))
 
 
 def _thresholds(lines):
