@@ -140,6 +140,20 @@ should confirm; about a third READ; the rest clean; well under a second each. In
 (garbled, a hunk cut short, a file header with no content, or fewer files than `--expect-files N`)
 exits 3 instead of reporting clean.
 
+### Shadow mode, outside the repositories
+
+`contrib/warden-shadow.py` runs `warden gate` over new pull request heads from a host you choose, so nothing
+is added to the repositories you watch and none of their code runs. It keeps a bare, blobless mirror of each
+repository and reads git objects (which arrive whole or not at all), refuses to judge unless each repository's
+config matches a SHA256SUMS manifest and the warden checkout is the commit you name, and prints a bounded
+digest that stays pending until you `ack` it with the id of the post that carried it.
+
+```sh
+python3 contrib/warden-shadow.py --warden . --warden-rev "$(git rev-parse HEAD)" --configs configs \
+  --manifest SHA256SUMS --state-dir state --cache cache --owner ORG --repos app api \
+  --since 2026-12-21T12:00:00Z run          # then: ... ack DIGEST_ID POST_ID
+```
+
 ## What it checks
 
 Every rule comes from Rattle's own documents; the source cites them.
