@@ -88,15 +88,27 @@ class GitCommit:
     def __init__(self, repo, ref):
         self.repo, self.ref = repo, ref
         self.label = ref
-        self._ids = None
+        self._ids = self._sha = None
         self.links, self.broken = {}, {}
 
     def _git(self, *args, data=None):
         return subprocess.run(["git", "-C", self.repo] + list(args), input=data, capture_output=True, check=True).stdout
 
+    def sha(self):
+        """The commit the ref names, resolved once. A ref that git would read as an option is refused."""
+        if self._sha is None:
+            if self.ref.startswith("-"):
+                raise ValueError("refusing a ref that starts with '-': %r" % self.ref)
+            try:
+                self._sha = self._git("rev-parse", "--verify", "--quiet", "--end-of-options",
+                                      self.ref + "^{commit}").decode().strip()
+            except subprocess.CalledProcessError:
+                raise ValueError("not a commit in %s: %r" % (self.repo, self.ref)) from None
+        return self._sha
+
     def files(self):
         if self._ids is None:
-            out = self._git("ls-tree", "-r", "-z", "--full-tree", self.ref)
+            out = self._git("ls-tree", "-r", "-z", "--full-tree", self.sha())
             blobs, linkoids = {}, {}
             for entry in out.split(b"\0"):
                 if not entry:
@@ -157,7 +169,7 @@ class GitCommit:
         if path in self.broken:
             raise ValueError("this link %s" % self.broken[path])
         path = self.links.get(path, path)
-        return self._git("show", "%s:%s" % (self.ref, path)).decode("utf-8", "replace")
+        return self._git("show", "%s:%s" % (self.sha(), path)).decode("utf-8", "replace")
 
 
 def open_tree(spec, repo=None):

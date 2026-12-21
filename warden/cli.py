@@ -95,7 +95,15 @@ def main(argv=None):
             base, head = source.open_tree(a.base, a.git), source.open_tree(a.head, a.git)
         else:
             base, head = source.Empty(), source.open_tree(a.tree)
-        result = review.review(base, head)
+        try:
+            # Resolve both refs up front: a review that can't read a side has not passed it.
+            for tree in (base, head):
+                if isinstance(tree, source.GitCommit):
+                    tree.sha()
+            result = review.review(base, head)
+        except (OSError, ValueError, subprocess.CalledProcessError) as e:
+            sys.stderr.write("warden %s could not read the trees: %s\n" % (a.cmd, e))
+            return 3
         sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n" if a.json else _markdown(result))
         if a.cmd == "surface":
             return 0

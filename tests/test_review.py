@@ -484,6 +484,30 @@ class Cli(unittest.TestCase):
         finally:
             shutil.rmtree(tmp)
 
+    def test_option_like_refs_are_refused(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            repo = os.path.join(tmp, "repo")
+            shutil.copytree(FIXTURE, repo)
+            git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+            subprocess.run(git[:3] + ["init", "-q", "-b", "main"], check=True)
+            subprocess.run(git + ["add", "-A"], check=True)
+            subprocess.run(git + ["commit", "-qm", "base"], check=True)
+            planted = os.path.join(tmp, "planted")
+            with self.assertRaises(ValueError):
+                source.GitCommit(repo, "--output=" + planted).files()
+            import contextlib
+            import io
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                # A ref that reads as an option, or one that isn't there, is an error (exit 3), never a crash or a pass.
+                self.assertEqual(main(["diff", "--git", repo, "--", "--output=" + planted, "HEAD"]), 3)
+                self.assertEqual(main(["diff", "--git", repo, "HEAD", "no-such-ref"]), 3)
+            self.assertIn("could not read", err.getvalue())
+            self.assertEqual([p for p in os.listdir(tmp) if p.startswith("planted")], [])
+        finally:
+            shutil.rmtree(tmp)
+
 
 if __name__ == "__main__":
     unittest.main()
