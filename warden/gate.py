@@ -443,9 +443,12 @@ def _read_test(f, path, whole):
     readings = [dict(f)]
     if whole:
         o_code, o_states, o_end = _scan(whole[0], path)
-        n_code, n_states, _ = _scan(whole[1], path)
+        n_code, n_states, n_end = _scan(whole[1], path)
         if o_end is None:
-            readings.append(dict(f, old_code=o_code, new_code=n_code, old_states=o_states, new_states=n_states))
+            full = dict(f, old_code=o_code, new_code=n_code, old_states=o_states, new_states=n_states)
+            # Both files read to a closed end: their real string boundaries settle what the diff alone has to guess,
+            # so that reading decides alone. A head left open (a wrap to the end) keeps both, as does a misread base.
+            readings = [full] if n_end is None else readings + [full]
     for g in readings:
         g["minus"], g["plus"] = _side(g, "-", path), _side(g, "+", path)
         g["hidden"], g["hidden_tests"], g["left_open"] = _hidden(g, path)

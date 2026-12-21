@@ -362,6 +362,14 @@ class Mutations(unittest.TestCase):
         self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    **OPTS,')
         self.assertFalse([f for f in self.run_review() if f["level"] == "red"])
 
+    def test_5008205934_reading_an_options_dict_leaves_it_constant(self):
+        self.edit("BUILD.bazel", 'load(', 'OPTS = {"visibility": ["//visibility:public"]}\n\nload(')
+        self.edit("BUILD.bazel", '    name = "ledger",', '    name = "ledger",\n    **OPTS,')
+        shutil.copy(os.path.join(self.head, "BUILD.bazel"), os.path.join(self.base, "BUILD.bazel"))
+        with open(os.path.join(self.head, "BUILD.bazel"), "a", encoding="utf-8") as f:
+            f.write('\nfilegroup(name = "d", srcs = [], visibility = OPTS.get("visibility"))\n')
+        self.assertFalse([f for f in self.run_review() if f["level"] == "red"])
+
     def test_other_load_change_is_read(self):
         self.edit("BUILD.bazel", 'load(', 'load("//tools:extra.bzl", "helper")\nload(')
         self.assertFinding("read", "load")

@@ -403,6 +403,9 @@ def _literal(node):
         return {"expr": ast.unparse(node)}
 
 
+# Starlark dict and list methods that read without changing; any other method call may change its object.
+READ_ONLY = ("get", "items", "keys", "values", "index", "count", "copy")
+
 # The keywords that decide what a Rattle rule proves or assumes. No Bazel helper takes any of them.
 PROOF_KEYS = ("proved", "proves_on_build", "unproved", "unproved_tests", "axioms", "cc_deps", "rust_deps")
 
@@ -455,8 +458,9 @@ def _parse_build(text, path):
                         changed.add(n.value.id)
             if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
                 changed.add(node.target.id)
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
-            changed.add(node.func.value.id)  # K.update(...), K.setdefault(...), L.append(...)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) \
+                and node.func.attr not in READ_ONLY:
+            changed.add(node.func.value.id)  # K.update(...), K.setdefault(...), L.append(...); not K.get(...)
         elif isinstance(node, (ast.For, ast.comprehension, ast.With, ast.NamedExpr)):
             for n in ast.walk(node.target if not isinstance(node, ast.With) else ast.Tuple(
                     [i.optional_vars for i in node.items if i.optional_vars], ast.Load())):

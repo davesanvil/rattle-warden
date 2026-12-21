@@ -1088,6 +1088,15 @@ class SecurityRecheck(unittest.TestCase):
         gate._scan(["x=a/b;" * 20000], "t.test.js")
         self.assertLess(time.monotonic() - start, 5)
 
+    def test_5008205921_wrapping_comment_lines_in_a_string_far_from_tests_is_clean_with_whole_files(self):
+        base = "import pytest\n" + "".join("# note %d\n" % i for i in range(20)) + TEST.split("import pytest\n", 1)[1]
+        new = base.replace("# note 0\n", '"""\n# note 0\n', 1).replace("# note 19\n", '# note 19\n"""\n', 1)
+        r = Repo(lambda r: r._write({"tests/test_calc.py": new}), base=dict(BASE, **{"tests/test_calc.py": base}))
+        try:
+            self.assertFalse(codes(r.findings(whole=True), "red"))
+        finally:
+            r.close()
+
     def test_n1_docstrings_and_strings_stay_clean(self):
         for name, change in {
             "docstring added": lambda r: r.edit("tests/test_calc.py", "def test_add():\n", 'def test_add():\n    """Adds."""\n'),
