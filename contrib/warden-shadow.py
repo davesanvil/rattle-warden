@@ -20,6 +20,7 @@ import argparse, datetime, fcntl, hashlib, json, os, re, subprocess, sys, tempfi
 TZ = zoneinfo.ZoneInfo("America/New_York")
 MAX_TRIES = 3             # failures before a pull request is reported as unresolved; it is still retried
 OVERLAP = datetime.timedelta(minutes=10)  # each run looks back this far for late-indexed updates
+LOOKBACK_KEEP = 24                        # partial look-back spans kept for retry, about a day of runs
 LAG = datetime.timedelta(minutes=5)       # search indexes trail updates, so a window ends this far in the past
 DIGEST_LINES, DIGEST_CHARS = 40, 3500     # the whole post, header included
 PER_PAGE, MAX_PAGE = 100, 10              # GitHub search: 100 a page, 1,000 results at most
@@ -72,7 +73,7 @@ class State:
         self.dir = a.state_dir
         self.path = os.path.join(a.state_dir, "state.json")
         self.data = json.load(open(self.path)) if os.path.exists(self.path) else {}
-        for k, v in (("seen", {}), ("retry", {}), ("watermark", {}), ("processed", {}), ("flags", {}), ("queue", []),
+        for k, v in (("seen", {}), ("retry", {}), ("watermark", {}), ("processed", {}), ("flags", {}), ("lookback", {}), ("queue", []),
                      ("digest", None)):
             self.data.setdefault(k, v)
 
@@ -300,18 +301,43 @@ def warn(st, flag, line, whole):
 
 def reconcile(a, st, repo, mirror, pol, clock, done):
     """Once a run: look back over the OVERLAP before the watermark for pull requests the search index listed
-    late. A bounded check (MAX_PAGE searches at most) that never moves the watermark. None: stop the run."""
+    late, and again over every earlier look-back that came back partial, each the exact same span, until it
+    comes back whole. Never moves the watermark. False: search failed. None: stop the run."""
     wm = parse(st.data["watermark"][repo])
-    try:
-        items, whole = listing(a, repo, wm - OVERLAP, wm, clock)
-    except TimeoutError:
-        return None
-    except Exception as e:
-        st.log("%s overlap search: %s" % (repo, e))
-        st.add("ERROR list-failed %s" % repo)
-        return False
-    warn(st, repo + ":overlap-incomplete", "ERROR search-incomplete %s: the look-back list was partial" % repo, whole)
-    return True if judge_all(a, st, repo, mirror, pol, clock, done, items) else None
+    spans = []
+    for span in st.data["lookback"].get(repo, []) + [[iso(wm - OVERLAP), iso(wm)]]:
+        if span not in spans:
+            spans.append(span)
+    owed, result = [], True
+    for i, (lo, hi) in enumerate(spans):
+        try:
+            items, whole = listing(a, repo, parse(lo), parse(hi), clock)
+        except TimeoutError:
+            owed, result = owed + spans[i:], None
+            break
+        except Exception as e:
+            st.log("%s look-back search: %s" % (repo, e))
+            st.add("ERROR list-failed %s" % repo)
+            owed, result = owed + spans[i:], False
+            break
+        if not judge_all(a, st, repo, mirror, pol, clock, done, items):
+            owed, result = owed + spans[i:], None
+            break
+        if not whole:
+            owed.append([lo, hi])
+    # A backstop: a search that stays partial for a day stops costing searches, and says so.
+    for lo, hi in owed[:-LOOKBACK_KEEP] if len(owed) > LOOKBACK_KEEP else []:
+        st.add("ERROR look-back-dropped %s %s..%s: never came back whole" % (repo, lo, hi))
+    owed = owed[-LOOKBACK_KEEP:]
+    if owed:
+        st.data["lookback"][repo] = owed
+    else:
+        st.data["lookback"].pop(repo, None)
+    if result is True:  # a stopped run settles nothing about the spans it did not reach
+        warn(st, repo + ":overlap-incomplete", "ERROR search-incomplete %s: a look-back list was partial; it is retried" % repo,
+             not owed)
+    st.save()
+    return result
 
 
 def scan(a, st, repo, mirror, pol, clock, done, cutoff):
@@ -347,7 +373,8 @@ def scan(a, st, repo, mirror, pol, clock, done, cutoff):
         st.save()
         return False
     st.data["watermark"][repo] = iso(hi)
-    st.data["processed"][repo] = {k: v for k, v in st.data["processed"][repo].items() if v >= iso(hi - OVERLAP)}
+    keep = min([iso(hi - OVERLAP)] + [lo for lo, _ in st.data["lookback"].get(repo, [])])
+    st.data["processed"][repo] = {k: v for k, v in st.data["processed"][repo].items() if v >= keep}
     st.save()
     return True
 

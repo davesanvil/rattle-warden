@@ -195,7 +195,7 @@ class Run(unittest.TestCase):
         data = self.run_once()
         self.assertEqual(data["watermark"]["app"], "2026-12-01T00:00:00Z")
         self.assertEqual(sum(l.startswith("ERROR search-incomplete app: GitHub") for l in data["queue"]), 1)
-        self.assertEqual(sum(l.startswith("ERROR search-incomplete app: the look-back") for l in data["queue"]), 1)
+        self.assertEqual(sum(l.startswith("ERROR search-incomplete app: a look-back") for l in data["queue"]), 1)
         self.incomplete = False
         data = self.run_once()
         self.assertEqual(sorted(set(self.judged)), [1, 2])
@@ -269,6 +269,31 @@ class Run(unittest.TestCase):
         self.assertEqual(sorted(set(self.judged)), list(range(1, 102)) + [500])
         forward = [s for s in self.searches if s[0] > shadow.parse("2026-12-01T00:00:00Z")]
         self.assertTrue(any(lo == hi for lo, hi, _ in forward), forward)
+
+
+    def test_a_partial_look_back_is_retried_until_whole(self):
+        # Run 1 judges #1-100. #101 is then indexed late, inside the look-back, and a duplicate row hides it.
+        self.fixed_now("2026-12-20T11:00:00Z")
+        self.items = [(n, "2026-12-20T10:50:00Z") for n in range(1, 101)]
+        self.run_once()
+        self.items.append((101, "2026-12-20T10:50:00Z"))
+        self.page_hook = lambda page, rows: [(100, "2026-12-20T10:50:00Z")] if page == 2 else rows
+        self.clock[0] = shadow.parse("2026-12-20T12:00:00Z")
+        self.items.append((102, "2026-12-20T11:30:00Z"))
+        data = self.run_once()
+        self.assertIn(102, self.judged)
+        self.assertNotIn(101, self.judged)
+        self.assertEqual(data["watermark"]["app"], "2026-12-20T11:55:00Z")  # forward discovery moved on
+        self.assertEqual(data["lookback"]["app"], [["2026-12-20T10:45:00Z", "2026-12-20T10:55:00Z"]])
+        # Run 3: the current look-back is a later span and comes back whole; the owed span is retried and #101 judged.
+        self.page_hook = None
+        self.clock[0] = shadow.parse("2026-12-20T13:00:00Z")
+        data = self.run_once()
+        self.assertEqual(self.judged.count(101), 1)
+        self.assertEqual(sorted(self.judged).count(50), 1)  # earlier verdicts kept, nothing judged twice
+        self.assertNotIn("app", data["lookback"])
+        self.assertNotIn("app:overlap-incomplete", data["flags"])
+        self.assertEqual(sum(l.startswith("ERROR search-incomplete app: a look-back") for l in data["queue"]), 1)
 
 
 if __name__ == "__main__":
