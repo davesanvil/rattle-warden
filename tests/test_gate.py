@@ -680,6 +680,18 @@ class CodexReview(unittest.TestCase):
                            **{"tests/test_a.py": a, "tests/test_b.py": b})
         self.assertIn(("red", "skip-added"), codes(found), found)
 
+    def test_5002437906_xfail_condition_true_with_spaces_is_red(self):
+        t = "def test_a():\n    assert 1 == 1\n"
+        found = self.found(lambda r: r.edit("tests/test_x.py", "def test_a", "@pytest.mark.xfail(condition = True)\ndef test_a"),
+                           **{"tests/test_x.py": "import pytest\n\n\n" + t})
+        self.assertIn(("red", "skip-added"), codes(found), found)
+
+    def test_5002437920_reordered_scoped_thresholds_are_clean(self):
+        before = '{\n  "coverageThreshold": {\n    "global": {"lines": 70},\n    "./b/": {"lines": 90},\n    "./a/": {"lines": 80}\n  }\n}\n'
+        after = '{\n  "coverageThreshold": {\n      "global": {"lines": 70},\n      "./a/": {"lines": 80},\n      "./b/": {"lines": 90}\n  }\n}\n'
+        found = self.found(lambda r: r.put("jest.config.json", after), **{"jest.config.json": before})
+        self.assertFalse(codes(found, "red"), found)
+
     def test_5000741372_each_scoped_threshold_counts(self):
         cov = '{\n  "coverageThreshold": {\n    "global": {\n      "lines": 90\n    },\n    "./src/": {\n      "lines": 80\n    }\n  }\n}\n'
         found = self.found(lambda r: (r.edit("jest.config.json", '"lines": 90', '"lines": 60'),

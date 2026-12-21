@@ -54,8 +54,17 @@ def _read(path):
 
 
 def _module_name(root):
-    m = re.search(r'\bmodule\s*\(\s*name\s*=\s*"([^"]*)"', _read(os.path.join(root, "MODULE.bazel")) or "")
-    return m.group(1) if m else None
+    """The `name` keyword of MODULE.bazel's module() call, whatever its quotes or keyword order."""
+    try:
+        tree = ast.parse(_read(os.path.join(root, "MODULE.bazel")) or "")
+    except (SyntaxError, RecursionError, MemoryError, ValueError):
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "module":
+            for k in node.keywords:
+                if k.arg == "name" and isinstance(k.value, ast.Constant):
+                    return k.value.value
+    return None
 
 
 def _remaps_rattle(root):

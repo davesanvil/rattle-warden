@@ -192,6 +192,14 @@ class Verdict(unittest.TestCase):
         self.rule("own", 'load("//bazel:rules.bzl", "rattle_binary")\nrattle_binary(name = "app")\n')
         self.assertEqual(self.label_of("//own:app"), "proved")
 
+    def test_module_name_in_any_quotes_or_order(self):
+        # PR #3 review: upstream's MODULE.bazel may use single quotes or put another keyword first.
+        self.rule("own", 'load("//bazel:rules.bzl", "rattle_binary")\nrattle_binary(name = "app")\n')
+        for decl in ("module(name = 'rattle')\n", 'module(version = "1.0", name = "rattle")\n'):
+            with open(os.path.join(self.root, "MODULE.bazel"), "w") as f:
+                f.write(decl)
+            self.assertEqual(self.label_of("//own:app"), "proved", decl)
+
     def test_bazel_bin_must_be_bazels_link(self):
         self.rule("ffi", 'load("@rattle//bazel:rules.bzl", "rattle_binary")\nrattle_binary(name = "app", cc_deps = [":c"])\n')
         # A committed bazel-bin folder holding an empty axioms file must not stand in for the build's output.

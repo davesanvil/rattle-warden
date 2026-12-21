@@ -38,7 +38,8 @@ ASSERTION = re.compile(r"\bassert\b|\bassert_\w+\(|\bself\.assert\w*\(|\bpytest\
 # condition holds (no node, not Linux), which is usually a fixture guard. The corpus showed most added
 # skips are the second kind, in new tests, so they are graded apart.
 # xfail(cond, ...) or xfail(condition=...) only applies where cond holds; xfail(reason=...) and xfail(True) always do.
-XFAIL_COND = r"\(\s*(condition\s*=\s*(?!True\b)|(?!True\b|\)|\w+\s*=(?!=))\S)|\([^)]*\bcondition\s*=\s*(?!True\b)"
+# The lookaheads take their own \s*, so `condition = True` can't backtrack a space past them and pass as conditional.
+XFAIL_COND = r"\(\s*(condition\s*=(?!\s*True\b)|(?!True\b|\)|\w+\s*=(?!=))\S)|\([^)]*\bcondition\s*=(?!\s*True\b)"
 SKIP_ALWAYS = re.compile(r"\bmark\.skip\b(?!if)|\bmark\.xfail\b(?!" + XFAIL_COND + r")|\bpytest\.xfail\(|@unittest\.skip\(|"
                          r"@unittest\.expectedFailure|\b(it|test|describe)\.(skip|todo|only)\(|\b(xit|xdescribe|xtest|fit|fdescribe)\(|"
                          r"\{\s*(skip|todo)\s*:\s*(true|['\"])|\bskip(if|If)\(\s*True\b")
@@ -692,6 +693,9 @@ def gate(diff_text, config=None):
         for key in sorted(set(before) | set(after)):
             name, lower_is_weaker = key
             was, now = before.get(key, []), after.get(key, [])
+            # The same values in another order is a reformat (a formatter sorting scopes), not a change.
+            if sorted(was) == sorted(now):
+                continue
             # Occurrences pair up in order: a global and a per-folder `lines` are two thresholds, not one.
             for b, a in zip(was, now):
                 if b != a:
