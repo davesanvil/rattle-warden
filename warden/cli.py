@@ -136,6 +136,7 @@ def main(argv=None):
             repo, base, head = a.git
             try:
                 text = gate.git_diff(repo, base, head)
+                read = gate.git_reader(repo, base, head)
             except (OSError, subprocess.CalledProcessError) as e:
                 # Say so plainly; a gate that can't read the change has not passed it.
                 sys.stderr.write("warden gate could not read %s...%s in %s: %s\n" % (base, head, repo, e))
@@ -143,7 +144,7 @@ def main(argv=None):
         else:
             base, head = "diff", a.diff
             text = sys.stdin.read() if a.diff == "-" else open(a.diff, encoding="utf-8", errors="replace").read()
-            repo = None
+            repo, read = None, None
         try:
             # A config that can't be read is an error: running without the protected paths would pass too much.
             config = gate.load_file(a.config) if a.config else gate.load_config_at(repo, base) if repo else None
@@ -154,7 +155,7 @@ def main(argv=None):
             parsed = gate.parse_diff(text)
             if a.expect_files is not None and len(parsed) != a.expect_files:
                 raise gate.DiffError("%d files in the diff, %d expected" % (len(parsed), a.expect_files))
-            found = gate.gate(text, config)
+            found = gate.gate(text, config, read)
         except gate.DiffError as e:
             # A diff that can't be read whole has not passed: say so, never report it clean.
             sys.stderr.write("warden gate could not read the change: %s\n" % e)

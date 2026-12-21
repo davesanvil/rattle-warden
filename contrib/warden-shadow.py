@@ -41,8 +41,9 @@ def quiet():
 
 
 def clean(text, limit=120):
-    # Text from the change reaches the digest only without control, format or line-separator characters.
-    text = "".join("?" if unicodedata.category(c)[0] in "CZ" and c != " " else c for c in str(text)).strip()
+    # Text from the change reaches the digest only without control, format or line-separator characters, and
+    # without the marks a chat reads as markup or a mention (`<!channel>`, `@here`), so a filename can't ping anyone.
+    text = "".join("?" if unicodedata.category(c)[0] in "CZ" and c != " " or c in "<>&@" else c for c in str(text)).strip()
     return text if len(text) <= limit else text[:limit - 3] + "..."
 
 

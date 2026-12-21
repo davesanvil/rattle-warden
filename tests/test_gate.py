@@ -98,9 +98,11 @@ class Repo:
     def rm(self, path):
         _git(self.root, "rm", "-q", path)
 
-    def findings(self):
+    def findings(self, whole=not os.environ.get("WARDEN_TEST_DIFF_ONLY")):
+        # whole: read test files whole, as `gate --git` does; else from the diff alone, as `gate --diff` does.
         text = gate.git_diff(self.root, "main", "change")
-        return gate.gate(text, gate.load_config_at(self.root, "main"))
+        read = gate.git_reader(self.root, "main", "change") if whole else None
+        return gate.gate(text, gate.load_config_at(self.root, "main"), read)
 
     def close(self):
         self.tmp.cleanup()
@@ -348,8 +350,8 @@ class SameFile(unittest.TestCase):
             r.close()
 
 
-class CarlImpl(unittest.TestCase):
-    """Carl's implementation review of 027275e."""
+class ImplReview(unittest.TestCase):
+    """The implementation review of 027275e."""
 
     def test_two_removed_copies_need_two_added(self):
         base = dict(BASE, **{"tests/test_dup.py": "def test_a():\n    assert x() == 1\n\n\ndef test_b():\n    assert x() == 1\n"})
@@ -827,7 +829,7 @@ class OutsideWorkflows(unittest.TestCase):
         self.assertIn(("red", "ci-softened"), codes(found), found)
 
     def test_editing_a_message_that_names_a_tool_removes_no_check(self):
-        # Carl's PR #3 review: rewording an echo is not losing the pytest call beside it.
+        # The PR #3 implementation review: rewording an echo is not losing the pytest call beside it.
         script = "#!/bin/sh\nset -e\necho \"Starting pytest\"\npython -m pytest -q tests\n"
         found = self.found(lambda r: r.edit("scripts/test.sh", "Starting pytest", "Starting unit tests"),
                            **{"scripts/test.sh": script})
@@ -935,6 +937,167 @@ class RefsAndSize(unittest.TestCase):
         found = gate.gate("\n".join(lines) + "\n")
         self.assertLess(time.monotonic() - t, 5)
         self.assertIn(("read", "asserts-replaced"), codes(found), found)
+
+
+class SecurityRecheck(unittest.TestCase):
+    """The security re-check of f9ea45d. Each test pins one finding that was clean or below RED."""
+
+    def found(self, change):
+        r = Repo(change)
+        try:
+            return r.findings()
+        finally:
+            r.close()
+
+    def test_n1_an_assert_turned_into_a_string_is_red(self):
+        cases = {
+            "one line": lambda r: r.edit("tests/test_calc.py", "    assert add(0.5, 0.5) == 1.0\n",
+                                         '    """assert add(0.5, 0.5) == 1.0"""\n'),
+            "bare string": lambda r: r.edit("tests/test_calc.py", "    assert add(0.5, 0.5) == 1.0\n",
+                                            "    'assert add(0.5, 0.5) == 1.0'\n"),
+            # Only the quote lines change; the asserts themselves stay as unchanged context.
+            "wrapped": lambda r: r.edit("tests/test_calc.py", "def test_add():\n", 'def test_add():\n    """\n')
+                                 or r.edit("tests/test_calc.py", "    assert add(-1, 1) == 0\n", '    assert add(-1, 1) == 0\n    """\n'),
+            "js template": lambda r: r.edit("web/calc.test.js", "  expect(add(0, 0)).toBe(0);\n",
+                                            "  `\n  expect(add(0, 0)).toBe(0);\n  `;\n"),
+            "js block comment": lambda r: r.edit("web/calc.test.js", "  expect(add(0, 0)).toBe(0);\n",
+                                                 "  /*\n  expect(add(0, 0)).toBe(0);\n  */\n"),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.assertIn(("red", "asserts-removed"), codes(self.found(change)))
+
+    def found_both(self, change):
+        """Findings from the diff alone and with the files read whole, as `gate --diff` and `gate --git` do."""
+        r = Repo(change)
+        try:
+            return {"diff": r.findings(whole=False), "git": r.findings(whole=True)}
+        finally:
+            r.close()
+
+    def test_pr4_r1_many_escapes_in_a_test_string_stay_fast(self):
+        line = '    "' + "\\x00" * 5000 + '",  # data\n'
+        start = time.monotonic()
+        add = lambda r: r.edit("tests/test_calc.py", "def test_add_floats", "DATA = [\n" + line + "]\n\n\ndef test_add_floats")
+        for mode, found in self.found_both(add).items():
+            self.assertFalse(codes(found, "red"), mode)
+        self.assertLess(time.monotonic() - start, 10)
+
+    SAMPLE = TEST + 'SAMPLE = """\nassert a == 1\nassert b == 2\nassert c == 3\n"""\n'
+
+    def test_pr4_r2_a_string_full_of_assert_text_cannot_hide_a_removed_assert(self):
+        def change(r):
+            r._write({"tests/test_calc.py": self.SAMPLE.replace("    assert add(0.5, 0.5) == 1.0\n", "    pass\n")
+                      .replace("assert b == 2", "assert b ==  2")})
+        r = Repo(change, base=dict(BASE, **{"tests/test_calc.py": self.SAMPLE}))
+        try:
+            self.assertIn(("red", "asserts-removed"), codes(r.findings(whole=True)))
+        finally:
+            r.close()
+
+    def test_pr4_b3_assert_text_in_a_one_line_string_is_not_an_assert(self):
+        for name, new in {"assigned": '    _ = "assert add(0.5, 0.5) == 1.0"\n',
+                          "joined": '    "assert add(0.5, 0.5) " "== 1.0"\n',
+                          "in a tuple": '    ("assert add(0.5, 0.5) == 1.0", None)\n'}.items():
+            with self.subTest(name):
+                found = self.found(lambda r: r.edit("tests/test_calc.py", "    assert add(0.5, 0.5) == 1.0\n", new))
+                self.assertIn(("red", "asserts-removed"), codes(found))
+        found = self.found(lambda r: r.edit("web/calc.test.js", "  expect(add(0, 0)).toBe(0);", '  "expect(add(0, 0)).toBe(0)";'))
+        self.assertIn(("red", "asserts-removed"), codes(found))
+
+    FAR = ("import pytest\nfrom calc import add\n\n\ndef test_add():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n"
+           "    assert add(1, 2) == 3\n    e = 5\n    f = 6\n    g = 7\n    h = 8\n")
+
+    def test_pr4_b4_a_wrapper_far_from_the_asserts_is_red(self):
+        q = "'" * 3
+        far_apart = self.FAR.replace("    a = 1\n", "    a = 1\n    %s\n" % q, 1).replace("    h = 8\n", "    h = 8\n    %s\n" % q, 1)
+        whole_file = "_ = %s\n" % q + self.FAR + q + "\n"
+        for name, new in {"far apart": far_apart, "whole file": whole_file}.items():
+            with self.subTest(name):
+                r = Repo(lambda r: r._write({"tests/test_calc.py": new}), base=dict(BASE, **{"tests/test_calc.py": self.FAR}))
+                try:
+                    diff, git = r.findings(whole=False), r.findings(whole=True)
+                finally:
+                    r.close()
+                self.assertTrue(codes(diff, "red") & {("red", "asserts-removed"), ("red", "text-left-open")}, diff)
+                self.assertIn(("red", "asserts-removed"), codes(git))
+                if name == "whole file":
+                    self.assertIn(("red", "tests-removed"), codes(git))
+
+    def test_5007289743_a_backtick_in_a_regex_opens_no_template(self):
+        for decl in ("const tick = /`/;", "const re = /[/`]+/g;", "if (/`'\"/.test(s)) x = 1;"):
+            with self.subTest(decl):
+                for mode, found in self.found_both(lambda r: r.edit("web/calc.test.js", 'import { add } from "./calc.js";\n',
+                                                                    'import { add } from "./calc.js";\n' + decl + "\n")).items():
+                    self.assertFalse(codes(found, "red"), (mode, found))
+        # A division is not a regex: the template after it still hides the assert.
+        found = self.found(lambda r: r.edit("web/calc.test.js", "  expect(add(0, 0)).toBe(0);\n",
+                                            "  const h = a / b / `\n  expect(add(0, 0)).toBe(0);\n  `;\n"))
+        self.assertIn(("red", "asserts-removed"), codes(found))
+
+    def test_pr4b_n1_a_misread_base_file_falls_back_to_the_diff(self):
+        # The lexer reads `/`/` after `)` as a division and a template; the base file then "ends" inside it.
+        base = JS.replace('import { add } from "./calc.js";\n', 'import { add } from "./calc.js";\nif (ok) /`/.test(s);\n')
+        r = Repo(lambda r: r._write({"web/calc.test.js": base.replace("  expect(add(0, 0)).toBe(0);\n", "")}),
+                 base=dict(BASE, **{"web/calc.test.js": base}))
+        try:
+            self.assertIn(("red", "asserts-removed"), codes(r.findings(whole=True)))
+        finally:
+            r.close()
+
+    def test_pr4b_n2_only_newlines_split_lines(self):
+        for sep in ("\f", "\x85", "\u2028", "\x1c"):
+            with self.subTest(repr(sep)):
+                found = self.found(lambda r: r.edit("tests/test_calc.py", "    assert add(0.5, 0.5) == 1.0\n",
+                                                    "    pass  # gone %sassert add(0.5, 0.5) == 1.0\n" % sep))
+                self.assertIn(("red", "asserts-removed"), codes(found))
+
+    def test_pr4b_n3_many_escaped_quotes_stay_fast(self):
+        start = time.monotonic()
+        self.assertEqual(gate._asserts(['x = "' + '\\"' * 50000 + ' \\']), 0)
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_pr4b_n4_a_string_continued_with_a_backslash_is_not_code(self):
+        for mode, found in self.found_both(lambda r: r.edit("tests/test_calc.py", "    assert add(0.5, 0.5) == 1.0\n",
+                                                            '    _ = "\\\n    assert add(0.5, 0.5) == 1.0\\\n    "\n')).items():
+            self.assertIn(("red", "asserts-removed"), codes(found), mode)
+
+    def test_pr4c_p1_a_division_is_not_a_regex(self):
+        # `i++ /`/ 1` divides, so the backtick opens a real template that hides what follows.
+        for opener in ("let i = 1; const t = i++ /`/ 1;", "const t = o.in /`/ 1;", "const t = {} /`/ 1;",
+                       "const t = x! /`/ 1;", "const t = a\n  /`/ 1;"):
+            with self.subTest(opener):
+                for mode, found in self.found_both(lambda r: r.edit(
+                        "web/calc.test.js", 'it("adds zero", () => {\n  expect(add(0, 0)).toBe(0);\n});\n',
+                        opener + '\nit("adds zero", () => {\n  expect(add(0, 0)).toBe(0);\n});\n/`/ 1;\n')).items():
+                    self.assertTrue(codes(found, "red") & {("red", "asserts-removed"), ("red", "tests-removed"),
+                                                           ("red", "text-left-open")}, (mode, found))
+
+    def test_pr4c_p2_the_languages_own_line_ends_split_lines(self):
+        py = lambda r: r.edit("tests/test_calc.py", "    assert add(0.5, 0.5) == 1.0\n",
+                              '    pass  # \r    """\n    assert add(0.5, 0.5) == 1.0\n    # \r    """\n')
+        js = lambda r: r.edit("web/calc.test.js", "  expect(add(0, 0)).toBe(0);\n",
+                              "  // \u2028/*\n  expect(add(0, 0)).toBe(0);\n  // \u2028*/\n")
+        for name, change in {"python CR": py, "js U+2028": js}.items():
+            with self.subTest(name):
+                for mode, found in self.found_both(change).items():
+                    self.assertIn(("red", "asserts-removed"), codes(found), mode)
+
+    def test_pr4c_p4_many_divisions_stay_fast(self):
+        start = time.monotonic()
+        gate._scan(["x=a/b;" * 20000], "t.test.js")
+        self.assertLess(time.monotonic() - start, 5)
+
+    def test_n1_docstrings_and_strings_stay_clean(self):
+        for name, change in {
+            "docstring added": lambda r: r.edit("tests/test_calc.py", "def test_add():\n", 'def test_add():\n    """Adds."""\n'),
+            "long docstring": lambda r: r.edit("tests/test_calc.py", "def test_add():\n",
+                                               'def test_add():\n    """Adds.\n\n    More words.\n    """\n'),
+            "string in an assert": lambda r: r.edit("tests/test_calc.py", "    assert add(0, 0) == 0\n",
+                                                    "    assert add(0, 0) == 0, \"zero\"\n"),
+        }.items():
+            with self.subTest(name):
+                self.assertFalse(codes(self.found(change), "red"))
 
 
 if __name__ == "__main__":
