@@ -101,7 +101,7 @@ class Shadow(unittest.TestCase):
 
 
 class Run(unittest.TestCase):
-    """cmd_run with GitHub, git and warden replaced: discovery, retries and the watermark."""
+    """cmd_run with GitHub, git and warden replaced: discovery windows, retries and the watermark."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -109,15 +109,20 @@ class Run(unittest.TestCase):
         shadow.quiet = lambda: False
         shadow.policy = lambda a, clock: "p" * 64
         shadow.mirror_for = lambda a, repo, clock: "/nonexistent"
-        self.searches, self.details = [], []
-        self.items = []
-        self.limit = None
+        self.searches, self.details, self.judged = [], [], []
+        self.items, self.limit, self.broken = [], None, set()
+        self.incomplete, self.on_search = False, None
 
-        def search_page(a, repo, since, page, clock):
-            self.searches.append(page)
+        def search_page(a, repo, lo, hi, page, clock):
+            self.searches.append((lo, hi, page))
             if self.items is None:
                 raise RuntimeError("search down")
-            return self.items[(page - 1) * 100:page * 100], len(self.items), False
+            hits = sorted((i for i in self.items if shadow.iso(lo) <= i[1] <= shadow.iso(hi)), key=lambda i: i[1])
+            if self.on_search:
+                self.on_search()
+            if self.incomplete:
+                hits = hits[len(hits) // 2:]
+            return hits[(page - 1) * 100:page * 100], len(hits), self.incomplete
 
         def detail(a, repo, n, clock):
             self.details.append(n)
@@ -125,12 +130,13 @@ class Run(unittest.TestCase):
                 raise TimeoutError("budget")
             if n in self.broken:
                 raise RuntimeError("detail down")
-            return {"number": n, "head": {"sha": "h%040d" % n}, "base": {"sha": "b" * 40}, "changed_files": 1}
+            return {"number": n, "head": {"sha": "%040d" % n}, "base": {"sha": "b" * 40}, "changed_files": 1}
 
-        self.broken = set()
-        shadow.search_page = search_page
-        shadow.detail = detail
-        shadow.judge = lambda a, repo, mirror, pr, clock: [{"level": "red", "code": "tests-removed", "path": "t.py"}]
+        def judge(a, repo, mirror, pr, clock):
+            self.judged.append(pr["number"])
+            return [{"level": "red", "code": "tests-removed", "path": "t.py"}]
+
+        shadow.search_page, shadow.detail, shadow.judge = search_page, detail, judge
 
     def tearDown(self):
         for k, v in self.saved.items():
@@ -158,20 +164,42 @@ class Run(unittest.TestCase):
         self.assertEqual(self.searches, [])
         self.assertTrue(any(l.startswith("ERROR not-seeded app") for l in data["queue"]), data["queue"])
 
-    def test_101_ties_at_a_page_edge_all_get_judged_across_runs(self):
-        self.items = [(n, "2026-12-21T10:00:00Z") for n in range(1, 102)]
+    def test_101_ties_all_get_judged_across_runs(self):
+        self.items = [(n, "2026-12-20T10:00:00Z") for n in range(1, 102)]
         self.limit = 100  # the first run runs out of time after 100
         self.run_once()
-        self.limit, self.details = None, []
+        self.limit = None
+        self.run_once()
+        self.assertEqual(sorted(set(self.judged)), list(range(1, 102)))
+
+    def test_an_update_during_a_scan_cannot_shift_a_pr_past_it(self):
+        self.items = [(n, "2026-12-20T%02d:%02d:00Z" % (n // 60, n % 60)) for n in range(1, 103)]
+        moved = []
+
+        def move_first():
+            if not moved:  # after the first list is read, #1 is updated and jumps to the end
+                moved.append(1)
+                self.items[0] = (1, "2026-12-21T00:00:00Z")
+        self.on_search = move_first
+        self.run_once()
+        self.assertEqual(sorted(set(self.judged)), list(range(1, 103)))
+
+    def test_an_incomplete_list_holds_the_watermark_and_warns_once(self):
+        self.items = [(1, "2026-12-20T10:00:00Z"), (2, "2026-12-20T11:00:00Z")]
+        self.incomplete = True
+        self.run_once()
         data = self.run_once()
-        self.assertEqual(self.details, [101])
-        self.assertEqual(len(data["seen"]), 101)
+        self.assertEqual(data["watermark"]["app"], "2026-12-01T00:00:00Z")
+        self.assertEqual(sum(l.startswith("ERROR search-incomplete") for l in data["queue"]), 1)
+        self.incomplete = False
+        data = self.run_once()
+        self.assertEqual(sorted(set(self.judged)), [1, 2])
+        self.assertNotIn("app:incomplete", data["flags"])
 
     def test_a_due_retry_runs_even_when_search_is_down(self):
-        self.items, self.broken = [(7, "2026-12-21T10:00:00Z")], {7}
+        self.items, self.broken = [(7, "2026-12-20T10:00:00Z")], {7}
         self.run_once()
-        data = self.run_once.__self__.args()  # same state dir
-        st = shadow.State(data)
+        st = shadow.State(self.args())
         st.data["retry"]["app#7"]["next_at"] = "2000-01-01T00:00:00Z"
         st.save()
         self.items, self.broken, self.details = None, set(), []
@@ -180,13 +208,12 @@ class Run(unittest.TestCase):
         self.assertNotIn("app#7", data["retry"])
 
     def test_a_pull_request_is_tried_once_a_run_even_when_due_and_listed(self):
-        self.items, self.broken = [(7, "2026-12-21T10:00:00Z")], {7}
+        self.items, self.broken = [(7, "2026-12-20T10:00:00Z")], {7}
         self.run_once()
         st = shadow.State(self.args())
         st.data["retry"]["app#7"]["next_at"] = "2000-01-01T00:00:00Z"
-        st.data["processed"] = {}
+        st.data["processed"], st.data["watermark"]["app"] = {}, "2026-12-01T00:00:00Z"
         st.save()
-        self.items = [(7, "2026-12-21T11:00:00Z")]
         data = self.run_once()
         self.assertEqual(data["retry"]["app#7"]["tries"], 2)
 
