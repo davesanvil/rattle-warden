@@ -17,8 +17,8 @@ It is pure Python with no dependencies, and neither command runs any of the code
 
 ## See it work
 
-An agent skipped a failing test, dropped an assert, lowered the coverage bar and added `|| true` to CI.
-The build went green. This is what `warden gate` prints:
+In this example, an agent skipped a failing test, dropped an assert, lowered the coverage bar and added `|| true`
+to CI. The build went green. `warden gate` prints:
 
 > **4 red, 1 to read, 0 to skip, across 3 changed files.**
 >
