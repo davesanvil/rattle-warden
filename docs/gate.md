@@ -1,11 +1,11 @@
-# `warden gate`, for any repository
+# `warden gate`, for tests, CI and rule files
 
 Proofs are one kind of contract. Most repositories have others: tests and their asserts, skip markers,
 the CI steps that run them, coverage and warning thresholds, and files a team treats as rules. An agent
 that can't make a check pass can weaken the check, and the build still goes green. `warden gate` reads a
 pull request's diff and sorts those changes into RED (a passing check would mean less), READ (what gets checked
 changed) and SKIP (nothing to review). It is lexical and reads Python,
-JavaScript/TypeScript and GitHub Actions.
+JavaScript/TypeScript and GitHub Actions. Tests in other languages are not read, so a clean result says nothing about them.
 
 | Change | Level |
 |---|---|

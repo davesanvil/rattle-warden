@@ -7,10 +7,10 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-DC9E01)](pyproject.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-DC9E01)](LICENSE)
 
-A coding agent that can't make a check pass can weaken the check instead. `warden` reads the change and shows
-you the few lines that make a passing build mean less, so you review those and not the whole diff.
+A coding agent that can't make a check pass can weaken the check instead. `warden` reads the change and points
+to the lines that make a passing build mean less, so you know where to look first.
 
-- **Any repository:** `warden gate` finds weakened tests, CI steps, thresholds and rule files.
+- **Python, JavaScript, TypeScript and GitHub Actions:** `warden gate` finds weakened tests, CI steps, thresholds and rule files.
 - **[Rattle](https://github.com/anthropics/rattle) code:** `warden diff` finds weakened contracts, specs and proof settings.
 
 It is pure Python with no dependencies, and neither command runs any of the code it reviews.
@@ -38,7 +38,7 @@ to CI. The build went green. `warden gate` prints:
 ```sh
 pip install git+https://github.com/davesanvil/rattle-warden
 
-warden gate --git . origin/main HEAD    # any repository
+warden gate --git . origin/main HEAD    # tests, CI and rule files
 warden diff --git . origin/main HEAD    # a Rattle crate
 ```
 
@@ -83,7 +83,7 @@ noisy it is and is not an independent score. All 5 reds were real removals of te
 
 Warden is a review aid against casual or accidental weakening. It is not a security boundary against an author
 who studies its rules, so keep a person on what it passes. It reads text, not meaning: it won't see the code
-under test mocked out, or a check moved to a job that nothing requires. [All known limits](docs/limits.md).
+under test mocked out, a check moved to a job that nothing requires, or tests in other languages. [All known limits](docs/limits.md).
 
 ## Read more
 
