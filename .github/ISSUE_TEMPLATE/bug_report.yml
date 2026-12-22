@@ -1,0 +1,28 @@
+name: Wrong result
+description: Something weakened came back clean, something harmless came back red, or a command failed
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: If the wrong result could be used to hide a change from a reviewer, report it privately from the Security tab instead.
+  - type: textarea
+    id: change
+    attributes:
+      label: Smallest change that shows it
+      description: A diff, or the before and after of one file. Remove anything private.
+      render: diff
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Command, what it printed, and what you expected
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`warden --version`, or the commit you installed"
+    validations:
+      required: true
