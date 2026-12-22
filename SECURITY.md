@@ -17,5 +17,5 @@ commit you tested, the command or workflow, and the smallest change that shows t
 - `warden verdict`: a label above `no-verdict` for a build in which no proof ran.
 - `action.yml`: anything in the reviewed change that runs, or that changes the step's result or summary.
 
-`verdict` builds the change, and building runs its code by design; run it only in a sandbox (see README).
+`verdict` builds the change, and building runs its code by design; run it only in a sandbox (see the warning in the README).
 Rattle's own threat model (its front end, AnTT, the build and caches) is upstream's.
