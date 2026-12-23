@@ -419,6 +419,21 @@ class ImplReview(unittest.TestCase):
         finally:
             r.close()
 
+    def test_js_skip_and_focus_names_only_count_in_js_and_ts(self):
+        helper = ("def fit(**kw):\n    return kw\n\n\ndef xit(n):\n    return n\n\n\n"
+                  "def test_fit():\n    assert fit(size=1)\n    assert xit(2) == 2\n    assert it.only(3) == [{'skip': 'x'}]\n")
+        for change in (lambda r: r.put("tests/test_fit.py", helper),
+                       lambda r: r.edit("tests/test_calc.py", "def test_add_floats", helper + "\n\ndef test_add_floats")):
+            repo = Repo(change)
+            self.addCleanup(repo.close)
+            self.assertNotIn("skip-added", {c for _, c in codes(repo.findings())})
+        for ext in ("js", "mjs", "jsx", "ts", "cts", "tsx"):
+            for old, new in (('it("adds",', 'fit("adds",'), ('it("adds zero"', 'xit("adds zero"')):
+                name = "web/calc.test." + ext
+                repo = Repo(lambda r: r.edit(name, old, new), base=dict(BASE, **{name: JS}))
+                self.addCleanup(repo.close)
+                self.assertIn(("red", "skip-added"), codes(repo.findings()), (ext, new))
+
     def test_a_commented_out_skip_is_not_a_skip(self):
         r = Repo(lambda r: r.edit("tests/test_calc.py", "def test_add():", "# @pytest.mark.skip\ndef test_add():"))
         try:

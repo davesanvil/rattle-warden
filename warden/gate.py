@@ -31,6 +31,7 @@ TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec|testing)/|(^|/)test_[^/]*\.
 COLLECTED = re.compile(r"(^|/)test_[^/]*\.py$|_test\.py$|(^|/)tests\.py$|\.(test|spec)\.[cm]?[jt]sx?$|(^|/)__tests__/(.+/)?[^/]+\.[cm]?[jt]sx?$")
 # Only source files hold tests a runner collects; a .md or .json under tests/ can't stand in for a moved assert.
 TEST_CODE = re.compile(r"\.(py|[cm]?[jt]sx?)$")
+JS_CODE = re.compile(r"\.[cm]?[jt]sx?$")
 TEST_NAME = re.compile(r"^\s*(?:async\s+)?def\s+(test\w*)\s*\(|^\s*(?:it|test)\s*\(\s*['\"`]([^'\"`]+)")
 TEST_DEF = re.compile(r"^\s*(async\s+)?def\s+test\w*\s*\(|^\s*(it|test)(\.each\([^)]*\))?\s*\(\s*['\"`]|^\s*class\s+Test\w*")
 ASSERTION = re.compile(r"\bassert\b|\bassert_\w+\(|\bself\.assert\w*\(|\bpytest\.raises\(|\bexpect\(|\bassert\.\w+\(|\bt\.(is|not|true|false|deepEqual|throws)\(")
@@ -41,8 +42,10 @@ ASSERTION = re.compile(r"\bassert\b|\bassert_\w+\(|\bself\.assert\w*\(|\bpytest\
 # The lookaheads take their own \s*, so `condition = True` can't backtrack a space past them and pass as conditional.
 XFAIL_COND = r"\(\s*(condition\s*=(?!\s*True\b)|(?!True\b|\)|\w+\s*=(?!=))\S)|\([^)]*\bcondition\s*=(?!\s*True\b)"
 SKIP_ALWAYS = re.compile(r"\bmark\.skip\b(?!if)|\bmark\.xfail\b(?!" + XFAIL_COND + r")|\bpytest\.xfail\(|@unittest\.skip\(|"
-                         r"@unittest\.expectedFailure|\b(it|test|describe)\.(skip|todo|only)\(|\b(xit|xdescribe|xtest|fit|fdescribe)\(|"
-                         r"\{\s*(skip|todo)\s*:\s*(true|['\"])|\bskip(if|If)\(\s*True\b")
+                         r"@unittest\.expectedFailure|\bskip(if|If)\(\s*True\b")
+# JavaScript's names only count in JavaScript and TypeScript: elsewhere fit() is an ordinary function.
+SKIP_ALWAYS_JS = re.compile(SKIP_ALWAYS.pattern + r"|\b(it|test|describe)\.(skip|todo|only)\(|"
+                            r"\b(xit|xdescribe|xtest|fit|fdescribe)\(|\{\s*(skip|todo)\s*:\s*(true|['\"])")
 SKIP_IF = re.compile(r"\bmark\.skipif\b(?!\(\s*True\b)|@unittest\.skip(If(?!\(\s*True\b)|Unless)\(|\bpytest\.(skip|importorskip)\(|\bself\.skipTest\(|"
                      r"\b(it|test|describe)\.skipIf\(|\bmark\.xfail(?=" + XFAIL_COND + r")")
 # Lines that switch a test off from the inside, with no skip marker at all.
@@ -839,29 +842,31 @@ def gate(diff_text, config=None, read=None):
         if TEST_CODE.search(path):
             f = dict(f, minus=_side(f, "-", path), plus=_side(f, "+", path))
             old_names |= {_test_name(l) for l in f["minus"]} - {None}
-        skips = lambda side: collections.Counter(l.strip() for l in f[side] if SKIP_ALWAYS.search(l))
+        js = bool(JS_CODE.search(path))
+        f = dict(f, js=js, skip=SKIP_ALWAYS_JS if js else SKIP_ALWAYS)
+        skips = lambda side: collections.Counter(l.strip() for l in f[side] if f["skip"].search(l))
         lost_skips += skips("minus") - skips("plus")
         sides.append(f)
     for f in sides:
-        always = _count(f["plus"], SKIP_ALWAYS) - _count(f["minus"], SKIP_ALWAYS)
+        always = _count(f["plus"], f["skip"]) - _count(f["minus"], f["skip"])
         new_tests = 0
         if always > 0:
             # A marker whose exact line left another file moved there with its test: nothing new is skipped.
-            gained = collections.Counter(l.strip() for l in f["plus"] if SKIP_ALWAYS.search(l))
-            gained -= collections.Counter(l.strip() for l in f["minus"] if SKIP_ALWAYS.search(l))
+            gained = collections.Counter(l.strip() for l in f["plus"] if f["skip"].search(l))
+            gained -= collections.Counter(l.strip() for l in f["minus"] if f["skip"].search(l))
             # ...but only if the test it sits on moved too: its definition is added here and was removed elsewhere.
             here = {_test_name(l) for l in f["plus"]} - {None}
-            gained &= collections.Counter(l.strip() for i, l in enumerate(f["plus"]) if SKIP_ALWAYS.search(l) and
+            gained &= collections.Counter(l.strip() for i, l in enumerate(f["plus"]) if f["skip"].search(l) and
                                           _skipped_name(f, i) in here & old_names)
             for text, n in gained.items():
                 moved = min(n, lost_skips[text], always)
                 lost_skips[text] -= moved
                 always -= moved
             # A marker on a test that didn't exist before switches off nothing the suite used to run.
-            new_tests = min(always, sum(1 for i, l in enumerate(f["plus"]) if SKIP_ALWAYS.search(l) and
+            new_tests = min(always, sum(1 for i, l in enumerate(f["plus"]) if f["skip"].search(l) and
                                         _skipped_name(f, i) not in old_names | {None}))
         guarded = _count(f["plus"], SKIP_IF) - _count(f["minus"], SKIP_IF)
-        focused = _count(f["plus"], FOCUS) - _count(f["minus"], FOCUS) > 0
+        focused = f["js"] and _count(f["plus"], FOCUS) - _count(f["minus"], FOCUS) > 0
         if focused:
             # .only stops every other test in the file from running, new file or not.
             out.append(finding(RED, "skip-added", f["new"], "test focused with .only; the rest of the file stops running"))
